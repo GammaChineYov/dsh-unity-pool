@@ -87,28 +87,44 @@ web 点「桥接」
 心跳排序也从「比 `at` 毫秒」改成「单调 `seq`」：同一毫秒内多个窗口 acquire 时，只比时间戳会退化成
 "先遍历者永远赢"，投递目标随机。
 
-## 宿主技术：WebView2（P2）
+## 宿主技术：WebView2 Core 层（P2）
 
-已核实本机 `_mini`：WebView2 Runtime `157.0.4341.60` 已安装（HKLM WOW6432Node EdgeUpdate），用户无需额外装；
-还需随包分发 `Microsoft.Web.WebView2.Core.dll` 托管层（NuGet 取）。
+已核实本机 `_mini`：WebView2 Runtime `157.0.4341.60` 已安装（HKLM WOW6432Node EdgeUpdate），用户无需额外装。
 
-### 宿主方式：子 HWND 覆盖层
+### 先否掉的两条路（都试过）
 
-WebView2 必须挂 Win32 HWND，而 `EditorWindow` 不是 HWND。做法：
+| 方案 | 结论 |
+|---|---|
+| WinForms `Form` + `WebView2` 控件 | **编译不过**。工程 API 兼容级别实际是 `netstandard2.1`（P4 的 csproj `TargetFramework` 实测），编译期引用集只有 `netstandard.dll`，Unity 的 compat shim 里**没有 `System.Windows.Forms`** |
+| Edge `--app` 独立窗口 | **不是内嵌**。用户实测点一下就切应用焦点，与"嵌在 Unity 里"完全不是一个预期，已删除 |
 
-1. 取 Unity 主窗口 HWND（`Process.GetCurrentProcess().MainWindowHandle`）；
-2. `System.Windows.Forms.Form { TopLevel = false, FormBorderStyle = None, Parent = unityHwnd }`
-   内放 `Microsoft.Web.WebView2.WinForms.WebView2`；
-3. `EditorApplication.update` 里用 `EditorWindow.position` → `SetWindowPos` 对齐矩形；隐藏/失焦时 `Hide()`；
-4. `Show()` 时 `Navigate(endpoint + "/?token=...&dshEmbed=win-1")` —— 这个参数就是自动桥接的开关。
+`gree/unity-webview`（CEF 老内核、只能占 Game 视图）、iframe（Unity 不渲染网页）同样不行。
 
-风险：子 HWND 永远浮在 Unity 绘制之上（Unity 的弹窗会被盖住 → 打开模态前先 `Hide()`）；
-域重载会销毁托管对象（`[InitializeOnLoad]` 里检测句柄失效重建）；高 DPI 需按 `pixelsPerPoint` 换算。
+### 实际方案：Core controller 直挂 Unity 主窗口
 
-### 被否掉的宿主方案
+```
+CoreWebView2Environment.CreateAsync(null, userDataDir, null)
+  → env.CreateCoreWebView2ControllerAsync(Unity 主窗口 HWND)
+    → controller.Bounds = EditorWindow 矩形（物理像素）
+    → controller.CoreWebView2.Navigate(url)
+```
 
-`gree/unity-webview`（CEF 老内核、只能占 Game 视图）、iframe（Unity 不渲染网页）、
-自写原生 UI 面板（等于重写整个会话前端，且做不到「兼容原生会话主框」）。
+不建 Form、不 `SetParent`、不起独立进程 —— 是编辑器里的一块视图，点它不切应用。
+
+**可行性依据（引用表实测）**：`Microsoft.Web.WebView2.Core.dll` 只引用
+`mscorlib / System / System.Core / System.Drawing`，这四个在 Unity netstandard2.1 的
+`compat/2.1.0/shims/netfx` 里都有；而 `Microsoft.Web.WebView2.WinForms.dll` 引用
+`System.Windows.Forms` —— 所以**只用 Core 层，绝不引 WinForms 层**。
+
+**全反射**（不 `using` 任何 WebView2 类型）：DLL 缺失时是运行时报一条可读错误，而不是让整个包
+编译失败、连「发到 DSH 输入框」一起废掉。`System.Drawing.Rectangle` 也用反射构造。
+
+随包分发：`Editor/Plugins/Microsoft.Web.WebView2.Core.dll`（NuGet net45）+ `Editor/Plugins/x86_64/WebView2Loader.dll`。
+Loader 在代码里按绝对路径 `NativeLibrary.Load` 预加载一次，不依赖 Unity 的 DllImport 搜索路径。
+
+已知风险：`controller.Bounds` 是相对父窗口客户区的物理像素，`EditorWindow.position` 是 GUI 点坐标，
+高 DPI 与编辑器工具栏偏移可能需要一个常量校正（实测再定）。
+
 
 ## 拖拽：内嵌方案唯一的真难点
 
