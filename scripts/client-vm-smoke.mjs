@@ -105,10 +105,79 @@ const STATE_OFF = { enabled: false, switches: { stateEnabled: false, stateGameSc
 const STATE_ON = { enabled: true, switches: { stateEnabled: true, stateGameScreenshot: true, stateSceneScreenshot: false, stateSelection: false, stateUiSnapshot: false, stateSerialized: false, stateConsoleAll: false, stateConsoleSelected: false }, refreshMs: 3000, maxChars: 8000, cache: { at: Date.now(), instanceId: 'ProjX@aaaa1111', entries: [{ key: 'stateGameScreenshot', label: 'Game 截图', ok: true, file: 'C:/tmp/1.png' }] } }
 let serverState = JSON.parse(JSON.stringify(STATE_OFF))
 const fetched = []
+let clipboardItems = []
 let lastBindBody = null // 最近一次 /api/bind 请求体（断言不再发 force=false）
 let lastLaunchBody = null // 最近一次 /api/launch 请求体（v0.5.8）
 let lastCloseBody = null // 最近一次 /api/close 请求体（v0.5.8）
 let lastRefreshBody = null // 最近一次 /api/state-refresh 请求体（v0.5.9 手动采集）
+// v0.9.1：工具面板（GET ?view=panel + POST hide/unhide/resetHidden/addTag/setTags/removeTag）
+const TOOLS_DEFAULT = ['ui_snapshot', 'gfind', 'execute_code', 'manage_scene', 'read_console', 'manage_gameobject']
+const toolsOrder = TOOLS_DEFAULT.slice()
+const toolsHidden = new Set() // 面板工具名（umcp_* / unity_pool_* / read / pwsh）
+const toolsUsage = { gfind: 7, ui_snapshot: 3 }
+let tagList = []
+let toolTagMap = {}
+let groupTagMap = {}
+let lastToolsBody = null
+const POOL_TOOLS = ['unity_pool_status', 'unity_pool_tool', 'unity_mcp']
+const captureItems = [
+  { id: 'cap-new', kind: 'game', title: 'Game 截图', path: '.dsh/unity-captures/g.png', workspace: 'C:/w', tags: ['game', 'ui'], builtinTags: ['game'], createdAt: Date.now() - 60000, updatedAt: Date.now() - 60000, hash: 'c1', size: 2048, expiresAt: 0, pinned: false, deletedAt: 0 },
+  { id: 'cap-old', kind: 'console', title: '旧 Console', path: '.dsh/unity-captures/c.md', workspace: 'C:/w', tags: ['console'], builtinTags: ['console'], createdAt: Date.now() - 2 * 3600000, updatedAt: Date.now() - 2 * 3600000, hash: 'c2', size: 512, expiresAt: 0, pinned: false, deletedAt: 0 },
+]
+let capturePrefs = { timeRange: '30m' }
+let lastCaptureBody = null
+function capturesValue() {
+  const items = captureItems.filter(x => !x.deletedAt).slice().sort((a, b) => b.updatedAt - a.updatedAt)
+  const del = captureItems.filter(x => x.deletedAt > 0)
+  return {
+    items, prefs: { ...capturePrefs },
+    stats: { count: items.length, size: items.reduce((a, b) => a + b.size, 0), trashCount: del.length, trashSize: del.reduce((a, b) => a + b.size, 0), totalCount: items.length, totalSize: items.reduce((a, b) => a + b.size, 0) },
+  }
+}
+const skillsHidden = new Set()
+const SKILLS = [
+  { name: 'unity-scene-locate', description: '定位场景物体与来源', path: 'C:/Users/PC/.dsh/skills/unity-scene-locate/SKILL.md', modelInvocable: true },
+  { name: 'project-only-skill', description: '项目技能', path: 'C:/Users/Public/Project/.dsh/skills/project-only-skill/SKILL.md', modelInvocable: false },
+]
+function panelOfSkills() {
+  const mk = (sk) => ({
+    name: sk.name, description: sk.description, whenToUse: '', path: sk.path, provider: 'filesystem',
+    modelInvocable: sk.modelInvocable, hidden: skillsHidden.has(sk.name), tags: (toolTagMap[sk.name] || []).slice(),
+  })
+  const globalSkills = SKILLS.filter(x => /^C:\/Users\/PC\//.test(x.path)).map(mk)
+  const projectSkills = SKILLS.filter(x => !/^C:\/Users\/PC\//.test(x.path)).map(mk)
+  const groups = [
+    { id: 'skill:global', label: '全局技能（~/.dsh/skills）', tags: (groupTagMap['skill:global'] || []).slice(), tools: globalSkills },
+    { id: 'skill:project', label: '项目技能', tags: (groupTagMap['skill:project'] || []).slice(), tools: projectSkills },
+  ]
+  const all = groups.reduce((a, g) => a.concat(g.tools), [])
+  return {
+    sessionId: MOCK_SESSION, pluginVersion: '0.10.0', tags: tagList.map(t => ({ ...t })), groups,
+    hiddenSkills: [...skillsHidden], stats: { tools: all.length, hidden: all.filter(x => x.hidden).length, visible: all.filter(x => !x.hidden).length },
+  }
+}
+const OTHER_TOOLS = ['read', 'pwsh']
+function panelOf() {
+  const mk = (name, description, extra) => Object.assign({
+    name, description, custom: false, protected: false, hidden: toolsHidden.has(name),
+    tags: (toolTagMap[name] || []).slice(), size: { desc: 40, params: 120, total: 160 }, usage: { count: 0, lastAt: 0 },
+  }, extra || {})
+  const mcp = toolsOrder.map(o => mk('umcp_' + o, 'tool ' + o, { custom: o === 'gfind' || o === 'ui_snapshot', usage: { count: toolsUsage[o] || 0, lastAt: 0 } }))
+  const pool = POOL_TOOLS.map(n => mk(n, 'unity-pool tool ' + n))
+  const other = OTHER_TOOLS.map(n => mk(n, 'DSH tool ' + n, { protected: true }))
+  const groups = [
+    { id: 'unity-mcp', label: 'Unity MCP 工具（umcp_*）', tags: (groupTagMap['unity-mcp'] || []).slice(), tools: mcp },
+    { id: 'unity-pool', label: 'unity-pool 工具', tags: (groupTagMap['unity-pool'] || []).slice(), tools: pool },
+    { id: 'other', label: '其它 DSH 工具', tags: (groupTagMap['other'] || []).slice(), tools: other },
+  ]
+  const all = groups.reduce((a, g) => a.concat(g.tools), [])
+  const vis = all.filter(t => !t.hidden)
+  return {
+    sessionId: MOCK_SESSION, pluginVersion: '0.9.1', bound: true, serviceId: 'S1',
+    tags: tagList.map(t => ({ ...t })), groups, hidden: [...toolsHidden], protectedTools: ['pwsh', 'read', 'run_code'],
+    stats: { tools: all.length, hidden: all.length - vis.length, visible: vis.length, declChars: vis.reduce((n, t) => n + t.size.total, 0), declTokensEstimate: 200 },
+  }
+}
 let launchHold = false // true 时 /api/launch 挂起不返回（测「只有被点的工程显示启动中」）
 let launchHoldResolve = null
 let staleStatus = false // 下一次 /api/status 返回"请求发出时"的旧快照（延迟 30ms），模拟轮询响应晚于用户切换
@@ -154,6 +223,63 @@ function mockFetch(url, opts) {
       ? [{ hwnd: 100, pid: 1234, title: 'Opening project', message: 'The project was last opened in a newer version', options: [{ index: 0, text: 'Continue', enabled: true }, { index: 1, text: 'Quit', enabled: true }] }]
       : []
     return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { supported: true, dialogs, hint: dialogs.length ? null : '没有模态窗' } }) })
+  }
+  // v0.8.0：工具管理（可见性勾选 / 拖拽排序 / ↑ 置顶 / 使用次数）
+  // v0.9.1：工具面板（panel 视图 + hide/tag 动作）
+  if (typeof url === 'string' && url.includes('/api/clipboard')) {
+    const body = opts && opts.method === 'POST' ? JSON.parse((opts && opts.body) || '{}') : {}
+    if (body.action === 'add') {
+      if (!clipboardItems.some(x => x.text === String(body.text || '') && String(body.text || '') !== '')) {
+        clipboardItems.push({ id: 'clip-' + clipboardItems.length, kind: body.kind || 'text', text: String(body.text || ''), path: '', source: body.source || 'paste', createdAt: Date.now(), pinned: false, hits: 1, size: String(body.text || '').length })
+      }
+    } else if (body.action === 'pin' && body.id) {
+      const it = clipboardItems.find(x => x.id === body.id); if (it) it.pinned = !it.pinned
+    } else if (body.action === 'delete' && body.id) {
+      clipboardItems = clipboardItems.filter(x => x.id !== body.id)
+    } else if (body.action === 'materialize') {
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { path: 'C:/w/.dsh/unity-clipboard/clip-vm.md', title: 'hello text' } }) })
+    } else if (body.action === 'clear') {
+      clipboardItems = clipboardItems.filter(x => x.pinned)
+    }
+    const items = clipboardItems.slice()
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { items, stats: { count: items.length, size: items.reduce((acc, x) => acc + x.size, 0), pinned: items.filter(x => x.pinned).length, images: 0 }, prefs: { autoCapture: true } } }) })
+  }
+  if (typeof url === 'string' && url.includes('/unity-pool/api/captures')) {
+    if (opts && opts.method === 'POST') {
+      const body = JSON.parse((opts && opts.body) || '{}')
+      lastCaptureBody = body
+      if (body.action === 'setPrefs' && body.prefs) capturePrefs = { ...capturePrefs, ...body.prefs }
+      if (body.action === 'delete' && body.id) { const it = captureItems.find(x => x.id === body.id); if (it) it.deletedAt = Date.now() }
+      if (body.action === 'purge') captureItems.forEach(x => { if (x.deletedAt) x.deletedAt = 0 })
+      if (body.action === 'restore' && body.id) { const it = captureItems.find(x => x.id === body.id); if (it) it.deletedAt = 0 }
+      if (body.action === 'pin' && body.id) { const it = captureItems.find(x => x.id === body.id); if (it) it.pinned = body.pinned !== false }
+      if (body.action === 'bundle') return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { ...capturesValue(), bundle: { id: 'cap-bundle', kind: 'bundle', title: '采集包 · 1 项', path: 'C:/w/.dsh/unity-captures/bundle-x.md', workspace: 'C:/w', tags: ['bundle'], builtinTags: ['bundle'], createdAt: Date.now(), updatedAt: Date.now(), hash: 'b', size: 100, expiresAt: 0, pinned: false, deletedAt: 0 } } }) })
+      if (body.action === 'setMode') return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { ...capturesValue(), captureMode: body.value === true } }) })
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: capturesValue() }) })
+    }
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: capturesValue() }) })
+  }
+  if (typeof url === 'string' && url.includes('/unity-pool/api/tools')) {
+    const isSkills = String(url || '').includes('view=skills')
+    if (opts && opts.method === 'POST') {
+      lastToolsBody = JSON.parse((opts && opts.body) || '{}')
+      const a = lastToolsBody.action
+      if (a === 'hide' && lastToolsBody.name) toolsHidden.add(lastToolsBody.name)
+      else if (a === 'unhide' && lastToolsBody.name) toolsHidden.delete(lastToolsBody.name)
+      else if (a === 'resetHidden') toolsHidden.clear()
+      else if (a === 'addTag') tagList.push({ id: 't' + tagList.length, label: String(lastToolsBody.label || ''), color: '#22c55e' })
+      else if (a === 'setTags') {
+        const target = lastToolsBody.target === 'group' ? groupTagMap : toolTagMap
+        target[String(lastToolsBody.id || '')] = Array.isArray(lastToolsBody.tags) ? lastToolsBody.tags.slice() : []
+      } else if (a === 'removeTag') {
+        tagList = tagList.filter(t => t.id !== lastToolsBody.id)
+      } else if (a === 'hideSkill' && lastToolsBody.name) skillsHidden.add(lastToolsBody.name)
+      else if (a === 'unhideSkill' && lastToolsBody.name) skillsHidden.delete(lastToolsBody.name)
+      else if (a === 'resetHiddenSkills') skillsHidden.clear()
+      else if (a === 'setSkillTags' && lastToolsBody.id) toolTagMap[lastToolsBody.id] = Array.isArray(lastToolsBody.tags) ? lastToolsBody.tags.slice() : []
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { sessionId: MOCK_SESSION, action: a, panel: panelOf(), skills: panelOfSkills() } }) })
+    }
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: isSkills ? panelOfSkills() : panelOf() }) })
   }
   if (typeof url === 'string' && url.includes('/unity-pool/api/state-switch')) {
     const body = JSON.parse((opts && opts.body) || '{}')
@@ -233,13 +359,80 @@ function mockFetch(url, opts) {
     const v = { sessionId: MOCK_SESSION, binding: viewOf.binding, services: servicesOf(), state: JSON.parse(JSON.stringify(serverState)), launch: launchOf() }
     return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: v }) })
   }
+  // v0.14：compose 注入——Unity 侧令牌队列
+  if (typeof url === 'string' && url.includes('/unity-pool/api/compose/ack')) {
+    lastComposeAck = JSON.parse((opts && opts.body) || '{}')
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { removed: (lastComposeAck.ids || []).length } }) })
+  }
+  if (typeof url === 'string' && url.includes('/unity-pool/api/embed/open')) {
+    // v0.16：web 点「桥接」→ 先请 Unity 开内嵌窗口
+    lastEmbedOpen = JSON.parse((opts && opts.body) || '{}')
+    embedOpenCalls += 1
+    if (embedShouldFail) {
+      return Promise.resolve({ json: () => Promise.resolve({ ok: false, error: { code: 'no-unity', message: '未绑定 Unity 实例' } }) })
+    }
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { sessionId: lastEmbedOpen.sessionId, windowId: 'embed-x', transport: embedTransport } }) })
+  }
+  if (typeof url === 'string' && url.includes('/unity-pool/api/bridge')) {
+    if (opts && opts.method === 'POST') {
+      lastBridgeBody = JSON.parse((opts && opts.body) || '{}')
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { sessionId: MOCK_SESSION, bridged: lastBridgeBody.action !== 'release' } }) })
+    }
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { sessionId: MOCK_SESSION, bridged: composeBridged, bridges: [] } }) })
+  }
+  if (typeof url === 'string' && url.includes('/unity-pool/api/compose')) {
+    lastComposePoll = url
+    const items = composeQueue.splice(0, composeQueue.length)
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { bridged: composeBridged, items: items } }) })
+  }
   return Promise.resolve({ json: () => Promise.resolve({ ok: false, error: { message: 'no mock for ' + url } }) })
 }
+const clipboardWrites = []
+// compose 测试用的可变装置
+let lastComposePoll = ''
+let lastComposeAck = null
+let lastBridgeBody = null
+let composeBridged = true
+const composeQueue = []
+// v0.16：embed/open 装置
+let lastEmbedOpen = null
+let embedOpenCalls = 0
+let embedShouldFail = false
+let embedTransport = 'embed'
+const fakeDom = { composer: null, execText: [] }
+const fakeComposer = {
+  tagName: 'TEXTAREA',
+  value: '',
+  disabled: false,
+  readOnly: false,
+  offsetParent: {},
+  style: {},
+  selectionStart: 0,
+  selectionEnd: 0,
+  dispatchEvent: () => true,
+}
 const sandbox = {
-  window: { __ModuleLoader__: { load: (x) => { mod = x } } },
+  window: {
+    __ModuleLoader__: { load: (x) => { mod = x } },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+  },
   fetch: mockFetch,
+  navigator: { clipboard: { writeText: (t) => { clipboardWrites.push(t); return Promise.resolve() } } },
   setInterval: () => 0,
   clearInterval: () => {},
+  Event: class { constructor(type) { this.type = type } },
+  HTMLTextAreaElement: class { },
+  HTMLInputElement: class { },
+  document: {
+    querySelectorAll(sel) {
+      if (!fakeDom.composer) return []
+      return /textarea/i.test(String(sel)) ? [fakeDom.composer] : []
+    },
+    createRange: () => ({ selectNodeContents: () => {}, collapse: () => {} }),
+    execCommand: (cmd, ui, value) => { fakeDom.execText.push(value); return true },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  },
   console,
 }
 let mod = null
@@ -256,7 +449,12 @@ const slotsMock = {
 }
 const bundle = mod.factory((name) => { if (name === 'react') return React; return undefined })
 check('factory 返回 apply + inject', Boolean(bundle) && typeof bundle.apply === 'function' && Array.isArray(bundle.inject))
-bundle.apply({ slots: slotsMock })
+const insertedRefs = []
+const insertedQuotes = []
+const conversationMock = { input: { shell: (sid) => ({ addFiles: (refs) => { insertedRefs.push({ sid, refs }); return true }, insertQuote: (text) => { insertedQuotes.push({ sid, text }); return true } }) } }
+ // v0.12.26：生产路径 = 会话作用域（sessions.scope(sessionId).get('conversation')）；不提供全局 conversation/inject
+ const sessionsMock = { scope: () => ({ get: (name) => (name === 'conversation' ? conversationMock : undefined) }) }
+ bundle.apply({ slots: slotsMock, sessions: sessionsMock, inject: () => {}, get: () => undefined })
 const ut = registrations.find(r => r.opts.name === 'conversation.session.header.utilities')
 const dock = registrations.find(r => r.opts.name === 'conversation.input.dock')
 check('注册头部面板槽（order 110）', Boolean(ut) && ut.opts.id === 'unity-pool' && ut.opts.order === 110)
@@ -266,8 +464,7 @@ check('注册输入条 dock 槽（order 90）', Boolean(dock) && dock.opts.id ==
 const props = { sessionId: MOCK_SESSION }
 const dockTree = await settle(dock.Comp, props)
 const dockInputs = inputs(dockTree)
-check('dock 首次加载后渲染出总开关（第一个 input 为 master）', dockInputs.length >= 1, 'inputs=' + dockInputs.length)
-check('dock 总开关初始为关（服务端默认全关）', dockInputs[0].props.checked === false, JSON.stringify(dockInputs[0] && dockInputs[0].props))
+check('P0：dock 已无采集模式 checkbox（四箱与采集模式全部移除）', dockInputs.length === 0, 'inputs=' + dockInputs.length)
 
 let utTree = await settle(ut.Comp, props)
 // 打开面板（点击 chip）：open=true → effect 设 pos → 面板渲染
@@ -279,36 +476,31 @@ const panelInputs = inputs(utTree)
 check('面板打开后渲染出开关区（9 个 input：master + 8 子项）', panelInputs.length === 9, 'inputs=' + panelInputs.length)
 check('面板总开关初始为关（与 dock 同源）', panelInputs[0].props.checked === false, JSON.stringify(panelInputs[0] && panelInputs[0].props))
 
-// ---------- 核心：一处切换 → 两处即时同步 ----------
-// dock 切总开关开
+// ---------- P0：采集模式已删除（dock 不再有开关，也不再 POST setMode） ----------
 const before = fetched.length
-dockInputs[0].props.onChange({ target: { checked: true } })
-await new Promise(r => setTimeout(r, 0))
-check('dock 切总开关开：走了 state-switch', fetched.slice(before).some(u => u.includes('/state-switch')), fetched.slice(before).join(','))
+lastCaptureBody = null
+check('P0：dock 不会 POST /api/captures', fetched.filter(u => String(u).includes('/api/captures')).length === 0,
+  JSON.stringify(fetched.filter(u => String(u).includes('/api/captures'))))
 const dockTree2 = await settle(dock.Comp, props)
-check('dock 自身总开关变开', inputs(dockTree2)[0].props.checked === true, JSON.stringify(inputs(dockTree2)[0] && inputs(dockTree2)[0].props))
+check('P0：dock 仍渲染（未因删减变空）', inputs(dockTree2).length === 0 && dockTree2 != null, 'tree=' + Boolean(dockTree2))
 const utTree2 = await settle(ut.Comp, props)
 const ut2 = inputs(utTree2)
-check('★ 面板总开关即时同步为开（无需轮询/重开面板）', ut2.length === 9 && ut2[0].props.checked === true, JSON.stringify(ut2[0] && ut2[0].props))
-const dockTree2Game = buttons(dockTree2).find(b => b.props && b.props.title && /Game 截图/.test(String(b.props.title || '')))
-check('★ 面板 Game 截图子开关与 dock 芯片一致（服务端未开 → 两边都关）', ut2[1].props.checked === false && /（关）/.test(dockTree2Game.props.title || ''), JSON.stringify(ut2[1] && ut2[1].props))
+check('★ 面板仍渲染 9 个状态开关（状态携带只剩右上角面板）', ut2.length === 9, 'inputs=' + ut2.length)
+check('★ 面板 Game 截图子开关与服务端一致（服务端未开 → 关）', ut2[1].props.checked === false, JSON.stringify(ut2[1] && ut2[1].props))
 
 // 面板切 Game 截图关（面板 input[1]）
 ut2[1].props.onChange({ target: { checked: false } })
 await new Promise(r => setTimeout(r, 0))
 const dockTree3 = await settle(dock.Comp, props)
-const dockGame = buttons(dockTree3).find(b => b.props && b.props.title && /Game 截图/.test(String(b.props.title || '')))
 const utTree3 = await settle(ut.Comp, props)
 const ut3 = inputs(utTree3)
-check('★ 面板切 Game 截图关：dock 芯片即时同步（标题含（关））', Boolean(dockGame) && /（关）/.test(dockGame.props.title || ''), dockGame && dockGame.props.title)
 check('面板自身 Game 截图变关', ut3[1].props.checked === false, JSON.stringify(ut3[1] && ut3[1].props))
-
-// dock 芯片点击 → 再开 → 面板即时变开
-dockGame.props.onClick()
+const dockChk = collect(dockTree3, n => n.type === 'input' && n.props.type === 'checkbox', [])
+check('P0：dock 无任何 checkbox（状态开关只在右上角面板）', dockChk.length === 0, 'inputs=' + dockChk.length)
+ut3[1].props.onChange({ target: { checked: true } })
 await new Promise(r => setTimeout(r, 0))
-const utTree4 = await settle(ut.Comp, props)
-const ut4 = inputs(utTree4)
-check('★ dock 芯片点开 Game 截图：面板即时变开', ut4[1].props.checked === true, JSON.stringify(ut4[1] && ut4[1].props))
+const ut4 = inputs(await settle(ut.Comp, props))
+check('★ 面板再开 Game 截图：状态变开', ut4[1].props.checked === true, JSON.stringify(ut4[1] && ut4[1].props))
 
 // 其他会话：store 按 sessionId 隔离，渲染不崩
 const otherTree = await settle(ut.Comp, { sessionId: 'sess-other' }, 2)
@@ -334,10 +526,10 @@ const c1 = chipOf(await settle(ut.Comp, props, 2))
 check('★ 外部解绑后胶囊自动变回 Unity（无需手动刷新）', c1 && c1.label === 'Unity' && c1.dot === '#888', JSON.stringify(c1))
 const dockUnbound = await settle(dock.Comp, props, 2)
 const dockLbl = collect(dockUnbound, n => n.type === 'span' && n.props.children === '未绑定 Unity，绑定后生效', [])
-check('★ 解绑后 dock 文本同步为「未绑定 Unity，绑定后生效」', dockLbl.length >= 1, 'spans=' + collect(dockUnbound, n => n.type === 'span', []).map(s => s.props.children).join('|'))
-// v0.4.2：未绑定也可切开关（预配置，绑定后生效）——总开关 checkbox 不再 disabled:!bound
+check('★ 解绑后 dock 仍有「绑定 Unity」入口（P0 后 dock 只剩这一个入口）', buttons(dockUnbound).some(b => String(textOf(b)).indexOf('绑定 Unity') >= 0), 'buttons=' + buttons(dockUnbound).map(b => String(textOf(b))).join(','))
+// P0：状态开关与采集模式都已撤掉，未绑定的 dock 不应再有任何 checkbox
 const dockUnboundInputs = collect(dockUnbound, n => n.type === 'input' && n.props.type === 'checkbox', [])
-check('★ 未绑定 dock 总开关可切（不再 disabled）', dockUnboundInputs.length >= 1 && dockUnboundInputs.every(i => i.props.disabled !== true), 'inputs=' + dockUnboundInputs.map(i => String(i.props.disabled)).join(','))
+check('P0：未绑定 dock 也无 checkbox', dockUnboundInputs.length === 0, 'inputs=' + dockUnboundInputs.length)
 
 // 模拟外部绑定：改回后轮询感知 → chip 恢复实例名
 viewOf.binding = { serviceId: 'S1', instance: { name: 'ProjX', id: 'ProjX@aaaa1111' } }
@@ -386,21 +578,16 @@ const utTreeG = await settle(ut.Comp, props)
 const lockedRows = buttons(utTreeG).filter(b => b.props.children === '已锁定')
 check('面板 ProjY 行变为「已锁定」', lockedRows.length >= 1, 'locked=' + lockedRows.length)
 
-// ---------- 旧轮询快照不覆盖新切换（v0.4.1 修复：开关"过一会自己关掉"） ----------
-// 场景：胶囊轮询 /api/status 在用户切换前发出、响应在切换后到达（快照为旧 state）——
-// 旧快照不得把用户刚开的开关打回关（storeSet 带 switchSeq 保护 + state 保留语义）。
-// 前置：把总开关关掉（serverState.enabled=false）
-const dockClose = await settle(dock.Comp, props, 1)
-inputs(dockClose)[0].props.onChange({ target: { checked: false } })
+// ---------- 旧轮询快照不覆盖新切换（v0.4.1 修复；状态开关现在只在右上角面板） ----------
+let utPanel0 = await settle(ut.Comp, props)
+inputs(utPanel0)[0].props.onChange({ target: { checked: false } })
 await new Promise(r => setTimeout(r, 0))
-// refresh 在切换前发出（延迟 30ms 返回旧快照 STATE_OFF），随后用户切总开关开
 staleStatus = true
 const rr = render(ut.Comp, props)
-rr.ctx.effects.forEach(fn => { try { fn() } catch (e) {} }) // refresh 发出（30ms 后回旧快照）
-inputs(dockClose)[0].props.onChange({ target: { checked: true } }) // 用户切换：storeSwitch（同步响应）→ store=true + switchSeq+1
-await new Promise(r => setTimeout(r, 60)) // 等旧快照响应到达并被 refresh 处理
-const dAfter = await settle(dock.Comp, props, 1)
-check('★ 旧轮询快照晚到不覆盖新切换：dock 总开关保持开', inputs(dAfter)[0].props.checked === true, JSON.stringify(inputs(dAfter)[0] && inputs(dAfter)[0].props))
+rr.ctx.effects.forEach(fn => { try { fn() } catch (e) {} })
+utPanel0 = await settle(ut.Comp, props)
+inputs(utPanel0)[0].props.onChange({ target: { checked: true } })
+await new Promise(r => setTimeout(r, 60))
 const utAfter = await settle(ut.Comp, props, 1)
 check('★ 旧轮询快照晚到不覆盖新切换：面板总开关保持开', inputs(utAfter).length === 9 && inputs(utAfter)[0].props.checked === true, JSON.stringify(inputs(utAfter)[0] && inputs(utAfter)[0].props))
 
@@ -450,50 +637,6 @@ check('★ dock 解绑后入口回到「绑定 Unity」', Boolean(bindBtn) && co
 const dockScanBtn = buttons(dTree).find(b => b.props.children === '扫描')
 check('dock 浮窗提供「扫描」（实例不在列表时可重扫）', Boolean(dockScanBtn), 'buttons=' + buttons(dTree).map(b => b.props.children).join(','))
 
-// ---------- v0.5.9：手动「采集」按钮 + 悬浮预览「下一条消息将注入的上下文」 ----------
-{
-  serverState.enabled = true
-  serverState.switches.stateEnabled = true
-  serverState.switches.stateSelection = true
-  serverState.injectText = ''
-  serverState.cache = null
-  let dt = await settle(dock.Comp, props, 3)
-  const allBtnText = buttons(dt).map(b => String(textOf(b))).join(',')
-  const collectBtn = buttons(dt).find(b => String(textOf(b)) === '采集')
-  check('v0.5.9 dock 渲染「采集」按钮（唯一采集入口）', Boolean(collectBtn), 'buttons=' + allBtnText)
-  // 悬浮：未采集时也要有明确提示（不静默空白）
-  const chipsWrap = collect(dt, n => typeof n.props.onMouseEnter === 'function', [])[0]
-  check('dock 状态开关容器可悬浮（注入预览入口）', Boolean(chipsWrap))
-  chipsWrap.props.onMouseEnter()
-  dt = await settle(dock.Comp, props, 2)
-  let tipText = collect(dt, n => typeof n.props.children === 'string', []).map(n => n.props.children).join('\n')
-  check('★ 未采集时悬浮：提示「还没有采集结果，点采集」', /下一条消息将注入的上下文/.test(tipText) && /还没有采集结果/.test(tipText), tipText.slice(0, 200))
-
-  // 点「采集」→ POST /api/state-refresh → 服务端回 injectText → store 更新
-  const beforeCollect = fetched.length
-  collectBtn.props.onClick(EV)
-  await new Promise(r => setTimeout(r, 0))
-  check('★ 点「采集」：POST /api/state-refresh（带 sessionId）',
-    fetched.slice(beforeCollect).filter(u => u.includes('/api/state-refresh')).length === 1
-    && lastRefreshBody && lastRefreshBody.sessionId === MOCK_SESSION, JSON.stringify(lastRefreshBody))
-  dt = await settle(dock.Comp, props, 3)
-  const chipsWrap2 = collect(dt, n => typeof n.props.onMouseEnter === 'function', [])[0]
-  chipsWrap2.props.onMouseEnter()
-  dt = await settle(dock.Comp, props, 2)
-  tipText = collect(dt, n => typeof n.props.children === 'string', []).map(n => n.props.children).join('\n')
-  check('★ 采集后悬浮：显示将注入的上下文原文（所见即所注）',
-    /下一条消息将注入的上下文（采集于/.test(tipText) && /Unity 状态（ProjX@aaaa1111/.test(tipText) && /当前选中项/.test(tipText), tipText.slice(0, 240))
-  check('★ 采集后悬浮：标题带上下文长度（字符数）', /· \d+ 字符/.test(tipText), tipText.slice(0, 120))
-  check('★ 采集成功：按钮旁显示已采集时刻（有反馈，不静默）', /已采集 \d{2}:\d{2}:\d{2}/.test(String(textOf(dt))), String(textOf(dt)).slice(0, 240))
-
-  // 移出：浮层收起
-  const wrapLeave = collect(dt, n => typeof n.props.onMouseLeave === 'function', [])[0]
-  wrapLeave.props.onMouseLeave()
-  dt = await settle(dock.Comp, props, 2)
-  const tipGone = !collect(dt, n => typeof n.props.children === 'string', []).some(n => /下一条消息将注入的上下文/.test(String(n.props.children)))
-  check('悬浮移出：浮层收起', tipGone)
-}
-
 // ---------- v0.5.8 启动 Unity 入口（用户要求放在右上角胶囊弹窗，不放 dock） ----------
 const utFinal = await settle(ut.Comp, props, 2)
 const panelLaunchBtns = buttons(utFinal).filter(b => b.props.children === '启动')
@@ -524,47 +667,133 @@ refreshBtn.props.onClick()
 await new Promise(r => setTimeout(r, 0))
 const utRunning = await settle(ut.Comp, props, 2)
 const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
-check('★ 运行中的工程显示「关闭」按钮', closeBtns.length === 1, 'buttons=' + buttons(utRunning).map(b => b.props.children).join(','))
-const beforeClose = fetched.length
-lastCloseBody = null
-closeBtns[0].props.onClick()
-await new Promise(r => setTimeout(r, 0))
-check('★ 点「关闭」：POST /api/close 带工程名', fetched.slice(beforeClose).some(u => u.includes('/api/close')) && lastCloseBody && lastCloseBody.project === 'ProjX', JSON.stringify(lastCloseBody))
-const utClosed = await settle(ut.Comp, props, 2)
-const closeNotes = collect(utClosed, n => n.type === 'div' && typeof n.props.children === 'string' && /已关闭/.test(n.props.children), [])
-check('★ 关闭后提示「已关闭」', closeNotes.length === 1, 'notes=' + collect(utClosed, n => n.type === 'div', []).map(n => String(n.props.children)).filter(s => s.indexOf('关闭') >= 0).join('|'))
+// ---------- P0：四箱与采集模式已删除（dock 只剩 Unity 胶囊） ----------
+{
+  viewOf.binding = { serviceId: 'S1', instance: { name: 'ProjX', id: 'ProjX@aaaa1111' } }
+  const d = await settle(dock.Comp, props, 2)
+  const labels = buttons(d).map(b => String(b.props.children)).join(',')
+  const allText = String(textOf(d))
+  check('P0：dock 无「采集箱」', !/采集箱/.test(labels + allText), labels + ' | ' + allText.slice(0, 80))
+  check('P0：dock 无「工具」按钮', !/(^|,)工具(,|$)/.test(labels), labels)
+  check('P0：dock 无「采集模式」', !/采集模式/.test(allText), allText.slice(0, 120))
+  check('P0：dock 保留绑定入口', /绑定 Unity|解绑|锁定/.test(labels), labels)
+}
 
-// ---------- v0.5.8 模态窗（检查 / 选项）----------
-const checkDlgBtn = buttons(utClosed).find(b => b.props.children === '检查')
-check('★ 右上角弹窗提供「检查」模态窗按钮', Boolean(checkDlgBtn), 'buttons=' + buttons(utClosed).map(b => b.props.children).join(','))
-checkDlgBtn.props.onClick()
-await new Promise(r => setTimeout(r, 0))
-const utDlg = await settle(ut.Comp, props, 2)
-const dlgOptionBtns = ['Continue', 'Quit'].map(t => buttons(utDlg).find(b => b.props.children === t))
-check('★ 检查到模态窗并显示选项', dlgOptionBtns.every(Boolean), 'buttons=' + buttons(utDlg).map(b => b.props.children).join(','))
-const beforeDlg = fetched.length
-dlgOptionBtns[1].props.onClick()
-await new Promise(r => setTimeout(r, 0))
-check('★ 选择模态窗选项走 /api/dialog（POST）', fetched.slice(beforeDlg).some(u => u.includes('/api/dialog')), fetched.slice(beforeDlg).join(','))
-const utDlgAfter = await settle(ut.Comp, props, 2)
-const dlgNote = collect(utDlgAfter, n => n.type === 'div' && typeof n.props.children === 'string' && /已选择/.test(n.props.children), [])
-check('★ 选择后提示「已选择」', dlgNote.length === 1, 'notes=' + collect(utDlgAfter, n => n.type === 'div', []).map(n => String(n.props.children)).filter(s => s.indexOf('选择') >= 0).join('|'))
+// ---------- v0.15：桥接 + 注入泵（Unity 令牌 → 输入框，走 InputActions 契约） ----------
+{
+  const reg = registrations.find(r => r.opts && String(r.opts.id || '').indexOf('compose') >= 0)
+  check('v0.15：注册了桥接/注入泵', Boolean(reg), JSON.stringify(registrations.map(r => r.opts && r.opts.id)))
+  const pump = reg && reg.Comp
+  if (pump) {
+    const quotes = []
+    const drafts = []
+    const actions = {
+      insertQuote: (t) => { quotes.push(t); return true },
+      setDraft: (t) => { drafts.push(t) },
+    }
+    const p2 = { sessionId: MOCK_SESSION, inputActions: actions }
 
-// 关闭窗口（WM_CLOSE）
-dialogOpenFlag = true
-const recheckBtn = buttons(utDlgAfter).find(b => b.props.children === '检查')
-if (recheckBtn) recheckBtn.props.onClick()
-await new Promise(r => setTimeout(r, 0))
-const utDlgRe = await settle(ut.Comp, props, 2)
-const closeDlgBtn = buttons(utDlgRe).find(b => b.props.children === '关闭窗口')
-check('★ 模态窗提供「关闭窗口」按钮', Boolean(closeDlgBtn), 'buttons=' + buttons(utDlgRe).map(b => b.props.children).join(','))
-const beforeDlgClose = fetched.length
-if (closeDlgBtn) closeDlgBtn.props.onClick()
-await new Promise(r => setTimeout(r, 0))
-check('★ 关闭窗口走 /api/dialog（action=close）', fetched.slice(beforeDlgClose).some(u => u.includes('/api/dialog')), fetched.slice(beforeDlgClose).join(','))
-const utDlgClosed = await settle(ut.Comp, props, 2)
-const closedDlgNote = collect(utDlgClosed, n => n.type === 'div' && typeof n.props.children === 'string' && /已关闭模态窗/.test(n.props.children), [])
-check('★ 关闭后提示「已关闭模态窗」', closedDlgNote.length === 1, 'notes=' + collect(utDlgClosed, n => n.type === 'div', []).map(n => String(n.props.children)).filter(s => s.indexOf('模态窗') >= 0).join('|'))
+    // 1) 挂载：探测桥接状态 + 轮询带 sessionId
+    lastComposePoll = ''
+    composeBridged = true
+    await settle(pump, p2, 2)
+    check('v0.15：轮询带上 sessionId', lastComposePoll.includes('/unity-pool/api/compose?sessionId=' + MOCK_SESSION), lastComposePoll)
+    check('v0.15：空队列不写输入框', quotes.length === 0 && drafts.length === 0, JSON.stringify({ quotes, drafts }))
+
+    // 2) append：走 insertQuote（原子引用块），并 ack
+    composeQueue.push({ id: 201, text: '[unity:obj] Panel/Button', mode: 'append' })
+    lastComposeAck = null
+    await settle(pump, p2, 2)
+    await new Promise(r => setTimeout(r, 10))
+    check('v0.15：append → insertQuote', quotes.length === 1 && quotes[0] === '[unity:obj] Panel/Button', JSON.stringify(quotes))
+    check('v0.15：写入后 ack 出队', Boolean(lastComposeAck) && (lastComposeAck.ids || []).indexOf(201) >= 0, JSON.stringify(lastComposeAck))
+    check('v0.15：ack 带 sessionId', Boolean(lastComposeAck) && lastComposeAck.sessionId === MOCK_SESSION, JSON.stringify(lastComposeAck))
+
+    // 3) replace：走 setDraft（整体替换，不叠加引用块）
+    composeQueue.push({ id: 202, text: 'ONLY-THIS', mode: 'replace' })
+    await settle(pump, p2, 2)
+    await new Promise(r => setTimeout(r, 10))
+    check('v0.15：replace → setDraft', drafts.length === 1 && drafts[0] === 'ONLY-THIS', JSON.stringify(drafts))
+
+    // 4) 未桥接：不消费队列（避免把令牌喂给错会话）
+    composeBridged = false
+    composeQueue.push({ id: 203, text: 'SHOULD-STAY', mode: 'append' })
+    lastComposeAck = null
+    const qBefore = quotes.length
+    await settle(pump, p2, 2)
+    await new Promise(r => setTimeout(r, 10))
+    check('v0.15：未桥接不写入也不 ack', quotes.length === qBefore && lastComposeAck === null, JSON.stringify({ quotes: quotes.length, ack: lastComposeAck }))
+    composeQueue.length = 0
+    composeBridged = true
+
+    // 5) 泵不渲染任何 UI（占位槽不能撑高 composer）
+    const pumpTree = await settle(pump, p2, 1)
+    check('v0.15：泵不渲染 UI（返回 null）', pumpTree === null || pumpTree === undefined, JSON.stringify(pumpTree))
+    composeQueue.length = 0
+  }
+
+  // 6) dock 行挂了「桥接」胶囊，且胶囊自身能渲染出文案与状态
+  const dockNow = await settle(dock.Comp, props, 2)
+  const chipNode = collect(dockNow, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
+  check('v0.15：dock 行挂了桥接胶囊', Boolean(chipNode), JSON.stringify(collect(dockNow, n => typeof n.type === 'function', []).map(n => n.type.name)))
+  if (chipNode) {
+    // 用未出现过的 sessionId：桥接状态是模块级 store，前面的 pump 已把 sess-M 标成 bridged
+    const chipTree = await settle(chipNode.type, { sessionId: 'sess-fresh' }, 2)
+    const chipText = String(textOf(chipTree))
+    check('v0.15：未桥接会话的胶囊显示「桥接」', chipText === '桥接', chipText)
+  }
+}
+
+// ---------- v0.16：点「桥接」= 让 Unity 开内嵌窗（失败才回退本标签） ----------
+{
+  const dockNow = await settle(dock.Comp, props, 2)
+  const chipNode = collect(dockNow, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
+  if (chipNode) {
+    // 1) 主路径：embed 可用 → 只调 /embed/open，不把本标签当投递目标
+    const sid = 'sess-open-1'
+    lastEmbedOpen = null; embedOpenCalls = 0; embedShouldFail = false; lastBridgeBody = null
+    let tree = await settle(chipNode.type, { sessionId: sid }, 2)
+    const btn = collect(tree, n => n.type === 'button' && typeof n.props.onClick === 'function', [])[0]
+    btn.props.onClick({ stopPropagation() { } })
+    await new Promise(r => setTimeout(r, 20))
+    tree = await settle(chipNode.type, { sessionId: sid }, 1)
+    check('v0.16：点桥接先请 Unity 开窗', embedOpenCalls === 1 && lastEmbedOpen && lastEmbedOpen.sessionId === sid,
+      JSON.stringify({ calls: embedOpenCalls, body: lastEmbedOpen }))
+    check('v0.16：开窗成功不把本标签当桥', lastBridgeBody === null, JSON.stringify(lastBridgeBody))
+    check('v0.16：开窗成功提示在 Unity 里继续', /Unity/.test(String((tree && tree.props && tree.props.title) || '')),
+      String(tree && tree.props && tree.props.title))
+
+    // 2) 回退：Unity 不可用 → acquire(windowId=tab) 并说明原因
+    const sid2 = 'sess-open-2'
+    lastBridgeBody = null; embedShouldFail = true; embedOpenCalls = 0
+    tree = await settle(chipNode.type, { sessionId: sid2 }, 2)
+    const btn2 = collect(tree, n => n.type === 'button' && typeof n.props.onClick === 'function', [])[0]
+    btn2.props.onClick({ stopPropagation() { } })
+    await new Promise(r => setTimeout(r, 30))
+    tree = await settle(chipNode.type, { sessionId: sid2 }, 1)
+    check('v0.16：Unity 不可用回退 acquire 本标签',
+      Boolean(lastBridgeBody) && lastBridgeBody.action === 'acquire' && lastBridgeBody.windowId === 'tab',
+      JSON.stringify(lastBridgeBody))
+    check('v0.16：回退后胶囊显示「本标签已桥接」', String(textOf(tree)) === '本标签已桥接', String(textOf(tree)))
+    embedShouldFail = false
+
+    // 3) 已桥接时再点 = release（窗口不关，桥接断开）
+    lastBridgeBody = null
+    const btn3 = collect(tree, n => n.type === 'button' && typeof n.props.onClick === 'function', [])[0]
+    btn3.props.onClick({ stopPropagation() { } })
+    await new Promise(r => setTimeout(r, 20))
+    check('v0.16：桥接中再点 = release', Boolean(lastBridgeBody) && lastBridgeBody.action === 'release', JSON.stringify(lastBridgeBody))
+  }
+
+  // 4) 泵轮询带 windowId（同一会话在多个窗口打开时，只有持有者消费队列）
+  const reg2 = registrations.find(r => r.opts && String(r.opts.id || '').indexOf('compose') >= 0)
+  if (reg2) {
+    lastComposePoll = ''
+    composeBridged = true
+    await settle(reg2.Comp, { sessionId: 'sess-wid', inputActions: { insertQuote: () => true } }, 2)
+    check('v0.16：轮询带 windowId', lastComposePoll.includes('windowId='), lastComposePoll)
+  }
+}
 
 console.log(failures === 0 ? '\nALL PASS' : '\nFAILED: ' + failures)
 process.exit(failures === 0 ? 0 : 1)

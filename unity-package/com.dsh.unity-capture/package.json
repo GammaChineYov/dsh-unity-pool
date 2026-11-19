@@ -1,0 +1,17 @@
+{
+  "name": "com.dsh.unity-capture",
+  "version": "0.4.0",
+  "displayName": "DSH Unity Bridge",
+  "description": "把 Unity 编辑器中的对象 / 组件 / 属性 / 资产 直接送入 DSH 会话输入框（引用令牌）；支持截屏落盘；可在编辑器内嵌 dsh 会话窗口（P2）。",
+  "unity": "2021.3",
+  "author": {
+    "name": "dsh-unity-pool"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek",
+    "bridge",
+    "compose",
+    "editor"
+  ]
+}

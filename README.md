@@ -118,7 +118,15 @@ New-Item -ItemType Junction -Path "C:\Users\PC\dsh-unity-pool\node_modules" -Tar
     # ---- 原生工具注册（v0.5.0，Claude 式工具清单）----
     nativeToolsEnabled: true   # 绑定成功后把该服务的 MCP 工具动态注册为原生工具（umcp_<工具名>），模型上下文直接可见可调
     nativeToolSchema: compact  # 参数 schema 形态：compact=基础标量类型+description、复杂参数不展开（省上下文，默认）；full=完整 inputSchema（与 Claude 注册 MCP 工具一致，参数校验最全但上下文开销大）
-    nativeToolAllowlist: []    # v0.6.0：原生工具白名单（写 MCP 原名，不含 umcp_ 前缀）。非空时只注册列表内工具，其余仍可经 unity_mcp 代理按需调用；空数组（默认）= 全部注册，保持旧行为。用于把 50+ 工具 schema 从每轮上下文里收窄
+    nativeToolAllowlist: []    # v0.6.0：原生工具白名单（写 MCP 原名，不含 umcp_ 前缀）。非空时只注册列表内工具，其余仍可经 unity_mcp 代理按需调用；空数组（默认）= 全部注册。v0.8.0：界面「工具」面板勾选的结果按服务持久化到 unity-pool-state.json 的 toolAllowlist，覆盖本配置（面板「全部暴露」= 清掉覆盖）
+    nativeToolDescChars: 120   # v0.8.1：原生工具描述字符上限（v0.8.0 已去掉每工具重复样板，描述仍可收窄；面板显示实际占用）
+    toolDetailMaxChars: 8000   # v0.8.0：unity_pool_tool 单次返回的字符预算（完整 description + inputSchema，超出截断标注）
+    protectedTools: []         # v0.9.0：额外「永不隐藏」的工具（内置已保护 shell/文件读写/run_code；隐藏它们会让 agent 无法改回配置）
+    # ---- 工具清单注入预算（v0.7.0；工具管理面板上色依据）----
+    toolListThresholdChars: 8192  # 工具清单（bind 的 tools 段，属于工具结果）超过该字符数时，宿主裁剪为「头部 + 尾部」
+    toolListHeadChars: 4096       # 头部保留字符数：排在这之前的工具，agent 一定看得到（绿）
+    toolListTailChars: 1024       # 尾部保留字符数：清单末尾这段内的工具同样可见（黄）
+    # ↑ 宿主组合了 dsh-compaction-tool-result-pruner 时，插件自动改用它的运行时配置（GET /api/tools 的 budgets.source='toolResultPruner'）
     # ---- 错误日志携带（v0.5.2，默认开）----
     errorWatchEnabled: true    # 每次 unity_mcp/umcp_* 调用「前后各检查一次」Console：期间新增的错误（编译错误/运行时报错）随本次调用结果返回
     errorWatchCount: 5         # 单次最多携带的新增错误条数（取新增批次里最早的 N 条）
@@ -148,6 +156,14 @@ New-Item -ItemType Junction -Path "C:\Users\PC\dsh-unity-pool\node_modules" -Tar
 
 **采集是手动的（v0.5.9，2026-10-21 用户裁定）**：插件**不再自动采集**——用户消息、绑定、开关切换、装配阶段都不触发采集。开关条右端新增绿色「**采集**」按钮：点一次按当前勾选项抓一次快照（`POST /api/state-refresh`），按钮旁显示「已采集 HH:mm:ss」或失败原因（未绑定/Unity 无响应都会明说，不再静默）；**之后每条消息都携带这份快照**（回合首步生成、同回合各 step 一致 → 宿主整段去重；重新采集才变）。**悬浮任意状态开关**会弹出浮层，内容 = `view.state.injectText`，即「下一条消息将注入的上下文原文」——所见即所注，未采集/总开关关时分别给出明确提示。
 
+**工具管理（v0.8.0，在「采集」右侧）**：点开「**工具**」= 当前绑定服务的 MCP 工具清单。每行 = **可见性勾选框 + 名字 + 声明体积（描述/参数）+ 使用次数（×N，所有会话累计）+ ↑ 置顶**，底部「刷新 / 全部暴露 / 默认顺序」，支持**拖拽排序**。
+
+- **勾选 = 让 agent 看到**：勾上 → 注册成 `umcp_<原名>` 原生声明（进每步上下文，按声明体积付费）；取消 → 从声明里裁掉（**不占每步体积，仍可 `unity_mcp(tool=...)` 代理调用**）。可见集合**按服务持久化**（`toolAllowlist`），多会话共享、重启保留。
+- **按数据裁剪**：面板给每个工具的声明字符数（描述/参数）与使用次数——按「用得多 + 声明小」决定暴露哪些；默认全量（55 个工具实测 ≈ 14K tokens/步），勾到常用 10~20 个可降到 2~4K tokens/步。
+- **声明体积已经瘦身（v0.8.0）**：去掉了每个工具重复的 `（unity-pool 原生代理 …）` / `调用前需先用 unity_pool_bind…` 样板（原先 55 个工具共 8,057 字符 ≈ 1.8K tokens/步）；描述上限 `nativeToolDescChars`（默认 300），参数只保留名称/类型/required/enum。
+- **精读靠 `unity_pool_tool`**：声明是精简版；需要完整参数说明/用法时 `unity_pool_tool(name)` 按需返回完整 `description + inputSchema`（预算 `toolDetailMaxChars`=8000），`unity_pool_tool()` 只回名字 + 一行描述 + 是否暴露 + 使用次数。
+- 顺序仍是 `unity_pool_bind` 的 `tools`、`unity_pool_status` 的 `tools.names`、`umcp_*` 注册顺序的统一来源；清单/顺序/体积/使用次数由 `GET /api/tools` 给出，改顺序与可见性走 `POST /api/tools`。
+
 **开关位置（方便按需切换）**：客户端在会话头部「Unity」胶囊（点开面板末段）与**输入框上方**（`conversation.input.dock` 槽，聊天输入框正上方一条）各有一组状态携带开关（总开关 + 8 项子开关），运行时点击即切（走 `POST /api/state-switch`，无需重启）；**开关按会话独立（v0.4.2）**——每个会话自己的开关（`stateSwitchesBySession` 按 sessionId 持久化，重启后本会话恢复上次设置），切换只影响本会话的采集/注入；**未绑定 Unity 也可切换**（预配置，灰显提示「未绑定 Unity，绑定后生效」，绑定后立即生效；子开关在总开关关闭时禁用）。旧版全局平铺 `stateSwitches` 自动迁移为全局默认层（所有会话的未覆盖项继承它）。
 
 **绑定入口两处（v0.5.3）**：头部「Unity」胶囊只在已有会话头部时存在，**新会话（首条消息前）没有头部槽** → 绑定入口另落在输入框上方 dock 左端的绑定芯片（点开 = 服务池实例列表 + 锁定/解绑/扫描），因此新会话也能提前绑定实例；两处都按默认绑定（并行开发同一实例是正常用法，不再先试探 `force:false` 再重试）。
@@ -162,13 +178,14 @@ New-Item -ItemType Junction -Path "C:\Users\PC\dsh-unity-pool\node_modules" -Tar
 |------|------|
 | `unity_pool_status` | 服务池 → 每服务实例列表（Name@hash/hash/是否本会话激活 + instancesValid/offlineStreak）+ 本会话锁定 + 最近归档自动解绑 lastAutoUnbind；**已绑定时附带该服务最新工具名速查 `tools: {count, names}`** |
 | `unity_pool_scan` | 服务重探 + 实例重读 + 扫描端口段发现新服务；**全程有预算（v0.5.5）**——单端口 `scanPortTimeoutMs`、整体 `scanTimeoutMs`（默认 20s），超时的端口记入返回的 `skippedPorts`，整体超时返回 `timedOut:true` + 已完成部分（不会永远「运行中」） |
-| `unity_pool_bind` | 锁定本会话目标实例（instance=Name@hash/hash 前缀 / serviceId / 自动分配；force 覆盖排他）；**每次绑定都返回该服务最新 MCP 工具列表 `tools`（name/description/inputSchema）+ `toolsCount`**（同服务重复绑定也重拉保持新鲜；拉取失败回退上次缓存并附 `toolsError`，不阻断绑定）；**绑定后该服务工具自动注册为原生工具 `umcp_<工具名>`（v0.5.0）**——模型上下文直接可见全部工具名/描述/参数并原生调用（等价 `unity_mcp` 转发，未绑定会话调用报「未锁定目标实例」）；**注意：工具列表为服务级并集**（同服务多工程实例的自定义工具合并列出，个别工具可能不属于当前实例，调用失败即说明该实例未注册） |
+| `unity_pool_bind` | 锁定本会话目标实例（instance=Name@hash/hash 前缀 / serviceId / 自动分配；force 覆盖排他）；**每次绑定都返回该服务最新 MCP 工具列表 `tools`（name/description/inputSchema）+ `toolsCount`**（同服务重复绑定也重拉保持新鲜；拉取失败回退上次缓存并附 `toolsError`，不阻断绑定）；**绑定后该服务工具自动注册为原生工具 `umcp_<工具名>`（v0.5.0）**——模型上下文直接可见全部工具名/描述/参数并原生调用（等价 `unity_mcp` 转发，未绑定会话调用报「未锁定目标实例」）；**工具清单顺序 = 服务级人工顺序（v0.7.0）**——输入框「采集」旁「工具」面板可拖拽/置顶，顺序按服务持久化，`tools`/`view.tools.names`/`umcp_*` 注册顺序统一走它；**注意：工具列表为服务级并集**（同服务多工程实例的自定义工具合并列出，个别工具可能不属于当前实例，调用失败即说明该实例未注册） |
 | `unity_mcp` | 代理 MCP 工具调用（自动 set_active_instance 到目标实例 → tools/call 转发）；**工具不在缓存列表时自动重拉 tools/list**；**工具名不存在时错误信息附带当前可用工具名列表（含相似工具名提示）**，选正确名称重试即可；**Unity 编译/刷新期间自动等待**（忙时探测最长 `busyMaxWaitMs`，默认 10s；可 `busyWaitEnabled:false` 关闭）；**调用失败返回附带编辑器状态 `editorState`**（isCompiling/isUpdating/progressCount，便于判断是否忙碌所致）；返回 `text`（image/audio/resource 内容块以 `[image: ...]` 占位，不静默丢弃）；**调用前后各检查一次 Console（v0.5.2）**——期间新增的错误（编译错误/运行时报错）随本次结果返回（结构化 `errorWatch` + 文本附在 `text` 末尾，默认前 5 条、单条 2000 字符，同一批只返回一次） |
 | `unity_pool_launch` | **启动 Unity 编辑器并等就绪、自动绑定本会话（v0.5.8）**：`project`（配置清单名）或 `projectPath`（任意工程绝对路径）；解析已装版本（`editorPaths`/`editorRoots`，版本不一致默认用已装版本并标 `mismatch`）、检查 `Temp/UnityLockfile` 防重复打开、以 `-projectPath`/`-logFile` 拉起、轮询服务池直到该工程实例出现（默认最长 `launchWaitReadyMs`=120s）→ 自动 `bind` 并带工具列表；返 `pid`/`logFile`/`instance`/`binding`，未就绪返 `ready:false` + 指引；可选 `editorPath`/`version`/`serviceId`/`waitMs`/`bind`/`waitReady`/`force`。**注意**：启动编辑器抢物理资源，Agent 自行启动前必须先写当日排期台账（`_mini`: `C:\Users\Public\Project\_schedule\YYYY-MM-DD.md`；`_pc`: `E:\dsh\schedule\YYYY-MM-DD.md`），单次 ≤30min |
 | `unity_pool_close` | **关闭 Unity 编辑器（v0.5.8 配套）**：`project` / `projectPath` / `pid`；默认优雅退出（Windows `taskkill` 不带 `/F`、*nix SIGTERM），等待 `closeWaitMs`=15s，超时返 `stillRunning` + 提示（可能有未保存改动），确认可丢弃后传 `force=true` 强杀；工程未运行时会顺手清理陈旧 `Temp/UnityLockfile`；关闭后若服务上**已没有任何 Unity 实例**，默认把 MCP 服务一并停掉（`stopServer:false` 保留）——包括本插件拉起的 `uvx/python` 子进程树、端口占用者，以及 Unity 侧「Start Server」留下的 `cmd /k`「MCP Server」终端窗口（`Library/MCPForUnity/TerminalScripts/mcp-terminal.cmd`，这正是「启动的终端残留」来源）。**运行判定修复**：以前只看锁文件存在（崩溃残留会被当成运行中），现在锁文件必须**被独占持有**才算运行，或本插件启动记录里的 PID 仍活着 |
 | `unity_pool_dialog` | **查看/选择/关闭 Unity 模态窗（v0.5.8 增强，Windows）**：`action=list`（默认）枚举 Unity 进程的 Win32 原生 `#32770` 对话框（版本不匹配、保存场景、确认框），返回 `title` / `message`（Static 文本）/ `options`（序号+文案+HWND）；`action=click` + `option`（序号或文案，如 `Continue` / `Don't Save` / `OK`）用 `BM_CLICK` 点击；`action=close` 用 `WM_CLOSE` 直接关闭窗口；都返回 `remaining`。可用 `project`/`projectPath`/`pid` 限定范围。**模态窗会阻塞 Unity 主线程导致 MCP 暂时掉线**：后台默认每 10s 扫描（`view.dialogs`，客户端弹窗自动显示），启动卡导入/关闭返回 `stillRunning`/`unity_mcp` 掉线失败都会自动附带 `dialogs`；`autoDismissDialogs` 可配置按标题/正文自动选择或关闭 |
 | `unity_pool_unbind` | 释放锁定 + 关闭本会话 MCP 会话（同时清掉本会话的错误携带游标，重绑后重建基线） |
 | `unity_pool_state` | 查看/**手动采集**本会话的 Unity 状态携带快照：`refresh:true`（默认）按开关采集一次并返回各项状态（截图文件路径/选中项/序列化字段/Console）+ `view.state`（开关值、缓存摘要、`injectText` = 下一条消息将注入的上下文原文）；`refresh:false` 只读缓存。v0.5.9 起插件不自动采集，本工具与界面「采集」按钮等价（显式采集） |
+| `unity_pool_tool` | **按需读工具详情（v0.8.0）**：`name` = MCP 原名 → 返回该工具完整 `description + inputSchema`（精读参数/用法；预算 `toolDetailMaxChars`，默认 8000，超出截断标注）；不传 `name` → 只回清单（名字 + 一行描述 + `exposed` 是否暴露给 agent + `usage` 使用次数）。用途：`umcp_*` 声明是精简版（描述上限、参数只留名称/类型/required/enum），需要细节或被 allowlist 裁掉的工具时用本工具 |
 
 `unity_mcp` 参数：`tool`（mcp-for-unity 工具名，如 manage_scene / manage_gameobject / manage_camera / read_console）、`params`（工具参数对象）、`instance`（可选临时覆盖）。
 
@@ -183,6 +200,8 @@ New-Item -ItemType Junction -Path "C:\Users\PC\dsh-unity-pool\node_modules" -Tar
 - `POST /unity-pool/api/state-refresh` `{sessionId}` —— **手动采集一次**（v0.5.9，「采集」按钮走这里）：未绑定返回 `400 not-bound`；采集异常时 `200` 但带 `error`（按钮据此显示原因）；成功返回新 `cache` + `injectText`（下一条消息将注入的原文）；
 - `POST /unity-pool/api/state-switch` `{sessionId, key, value}` —— 运行时切换状态开关（key: stateEnabled / stateGameScreenshot / stateSceneScreenshot / stateSelection / stateUiSnapshot / stateSerialized / stateConsoleAll / stateConsoleSelected / stateConsoleError，无需重启）。
 - `GET /unity-pool/api/launch` —— 启动能力摘要（工程清单 + 最近启动记录，同 `view.launch`）；
+- `GET /unity-pool/api/tools?sessionId=<id>` —— **工具管理视图（v0.8.0）**：顺序 + 可见性（`exposed` / `allowlistManaged`）+ 每工具声明体积（`declDescChars`/`paramChars`/`enumChars`/`declChars`）+ 使用次数（`usage.count`/`lastAt`）+ 汇总（`declTotalChars`/`declExposedChars`/`declTokensEstimate`）；旧字段（`state: head|tail|cut`、`budgets`）保留；
+- `POST /unity-pool/api/tools` `{sessionId, action, name?, names?, order?}` —— 顺序：`reorder` / `promote` / `resetOrder`；可见性：`allow` / `deny` / `setAllowlist` / `resetAllowlist`（勾选「让 agent 看到哪些工具」，按服务持久化；空集合按「全部」处理）；隐藏（v0.9.0）：`hide` / `unhide` / `resetHidden`（全局，装配期过滤；受保护工具返回 400 `受保护、不能隐藏`）。返回更新后的管理视图。
 - `POST /unity-pool/api/launch` `{sessionId, project? | projectPath?, editorPath?, version?, serviceId?, waitReady?, waitMs?, bind?, force?}` —— 启动编辑器并等实例就绪、自动绑定（v0.5.8；客户端「启动 Unity」走这里）。
 - `GET /unity-pool/api/dialog?projectPath=&pid=` —— 枚举 Unity 原生模态窗（title/message/options）；
 - `POST /unity-pool/api/dialog` `{sessionId, action:'list'|'click'|'close', projectPath?, pid?, hwnd?, option?}` —— 查看/选择/关闭模态窗（Windows）。
@@ -190,10 +209,68 @@ New-Item -ItemType Junction -Path "C:\Users\PC\dsh-unity-pool\node_modules" -Tar
 ## 测试
 
 ```powershell
-node "C:\Users\Landrom\dsh-unity-pool\scripts\smoke-test-v2.mjs"   # 305 项：mock mcp-for-unity ×2 + 实例发现/会话锁定/排他/会话隔离/代理转发/动态工具重拉/跨服务重拉/重复绑定带工具/未知工具错误附工具名+相似提示/view 工具名速查/tools 失败回退缓存/图片占位/53 工具全量对照/scan/持久化/工具/HTTP/忙时等待/失败附状态/探测失败保守等待/归档自动解绑/归档解绑动态通知/状态携带（默认全关/全项采集/截图落盘/防超长/开关切换/单项失败/context 注入/HTTP）+ 状态开关 per-session（隔离/持久化/迁移/缺 sessionId 拒绝）+ v0.5.0 原生工具注册（绑定注册 umcp_*/compact 标量保留+复杂不展开/full 完整 schema/未绑定报错/已绑定转发成功/view.nativeTools 摘要/stop 注销/跨服务同名接管/解绑不注销/nativeToolsEnabled=false 禁用）+ v0.5.2 错误日志携带（首次建基线/新增带回/明细进 text/编译错误识别/同批只报一次/超上限只显前 5 条/单条 2000 字符截断/Console 清空不误报/编译完成无错误/编译+编译错误/view 摘要/解绑重建基线/自定义上限/开关关闭零探测/计数不可用降级）+ v0.5.5 扫描卡死回归（响应体永不结束的挂起服务/挂起端口/串行链自愈/工具级预算内返回）+ v0.5.6 冷启动补齐回归（绑定前无缓存/同步求值为空串/装配瀑布注册/装配阶段补齐/回合缓存/热缓存零等待/未开状态不注入/失败有界返回/冷却不重复等待/开关可关闭）+ v0.5.8 启动编辑器（编辑器版本解析/启动参数/等待实例自动绑定/view.launch/重复打开保护/未就绪路径/版本 mismatch/allowAnyProject/lockfile 判定/HTTP launch） + v0.5.9 手动采集（采集按钮接口填缓存/未绑定明确报错/injectText=将注入原文/空串不入回合缓存/采集后首条消息带状态块/不再注册 assemble/绑定与开关不再自动采集/忙时照常采集/挂起服务有界返回） + v0.6.0 原生工具白名单（空数组=全量旧行为/config 默认空/只注册列表内/列表外不注册/view.rules 暴露/列表外仍可代理调用/stop 无残留）（UNITY_POOL_LIB 环境变量可指向被测 lib）
+node "C:\Users\Landrom\dsh-unity-pool\scripts\smoke-test-v2.mjs"   # 355 项：mock mcp-for-unity ×2 + 实例发现/会话锁定/排他/会话隔离/代理转发/动态工具重拉/跨服务重拉/重复绑定带工具/未知工具错误附工具名+相似提示/view 工具名速查/tools 失败回退缓存/图片占位/53 工具全量对照/scan/持久化/工具/HTTP/忙时等待/失败附状态/探测失败保守等待/归档自动解绑/归档解绑动态通知/状态携带（默认全关/全项采集/截图落盘/防超长/开关切换/单项失败/context 注入/HTTP）+ 状态开关 per-session（隔离/持久化/迁移/缺 sessionId 拒绝）+ v0.5.0 原生工具注册（绑定注册 umcp_*/compact 标量保留+复杂不展开/full 完整 schema/未绑定报错/已绑定转发成功/view.nativeTools 摘要/stop 注销/跨服务同名接管/解绑不注销/nativeToolsEnabled=false 禁用）+ v0.5.2 错误日志携带（首次建基线/新增带回/明细进 text/编译错误识别/同批只报一次/超上限只显前 5 条/单条 2000 字符截断/Console 清空不误报/编译完成无错误/编译+编译错误/view 摘要/解绑重建基线/自定义上限/开关关闭零探测/计数不可用降级）+ v0.5.5 扫描卡死回归（响应体永不结束的挂起服务/挂起端口/串行链自愈/工具级预算内返回）+ v0.5.6 冷启动补齐回归（绑定前无缓存/同步求值为空串/装配瀑布注册/装配阶段补齐/回合缓存/热缓存零等待/未开状态不注入/失败有界返回/冷却不重复等待/开关可关闭）+ v0.5.8 启动编辑器（编辑器版本解析/启动参数/等待实例自动绑定/view.launch/重复打开保护/未就绪路径/版本 mismatch/allowAnyProject/lockfile 判定/HTTP launch） + v0.5.9 手动采集（采集按钮接口填缓存/未绑定明确报错/injectText=将注入原文/空串不入回合缓存/采集后首条消息带状态块/不再注册 assemble/绑定与开关不再自动采集/忙时照常采集/挂起服务有界返回） + v0.6.0 原生工具白名单（空数组=全量旧行为/config 默认空/只注册列表内/列表外不注册/view.rules 暴露/列表外仍可代理调用/stop 无残留） + v0.7.0 工具管理（未绑定提示/预算优先读宿主 tool-result-pruner/默认顺序自定义优先/每个工具带起始位置与可见性/位置递增/超预算判 pruned 且可见与被裁并存/置顶变 head/顺序按服务持久化/reset 恢复默认/未知操作与未绑定报错/HTTP GET+POST） + v0.7.1 工具管理·介绍长度（每工具 descChars（含 gfind 精确值）/描述合计/entryChars；client 行内「描述 N」与浮窗「描述合计」） + v0.8.0（去样板（断言描述不含服务名/原生代理前缀、正文=原描述）/声明体积拆分（declDescChars+paramChars=declChars）/合计与 token 估算/enum 单列/使用频率累加与持久化/可见性 allow·deny·setAllowlist·resetAllowlist·空集合=全部/原生注册随可见性增减/覆盖集合持久化/unity_pool_tool 清单与详情与未知工具/HTTP allow+resetAllowlist）；client-vm-smoke **87 项全过**（工具按钮/GET/勾选 deny → 变「已裁剪」/×N 使用次数/描述·参数·声明汇总/全部暴露/拖拽/置顶/默认顺序/未绑定提示）（UNITY_POOL_LIB 环境变量可指向被测 lib）
 ```
 
+## 采集箱（v0.11）
+
+采集模式 + 采集箱把 Unity 里的内容变成输入框里的原生内联胶囊。规格：[docs/capture-box-spec.md](docs/capture-box-spec.md)。
+
+1. **重启 dsh web**，浏览器 Ctrl+F5；
+2. dock 打开「采集模式」；
+3. 装 Unity 采集包：`pwsh scripts/install-unity-capture.ps1 -ProjectPath "<Unity 工程>"`，然后在 Unity 里 `Tools/DSH Capture/设置…` 确认端点和工作室；
+4. Unity 里 Hierarchy 右键「发送到 DSH/选中对象上下文」等，内容会落到 `<工作区>/.dsh/unity-captures/` 并进采集箱；
+5. DSH 打开「采集箱」→ 可搜索/时间筛选/标签选中 → 「插入选中」（逐条胶囊）或「合并插入」（一个 bundle 胶囊）。
+
+没有 Unity 时可用演示脚本自检采集通道（会写入两条示例采集项）：
+
+```powershell
+node scripts/capture-demo.mjs "<工作区绝对路径>"
+```
+
+Unity 采集包的 C# 可用脚本做**离线编译校验**（找到 Unity 安装里的 Roslyn）：
+
+```powershell
+pwsh scripts/check-unity-capture.ps1
+```
+
+限制：无法读取/删除草稿内单个 chip（标签取消不删草稿胶囊）；Console 选中项依赖 Unity 内部 API（当前发送最近错误/警告）；Game 视图截屏为相机 RT 渲染；插件插入依赖宿主 `SessionInputShell.addFiles`（内部契约）。
+
 ## 变更日志
+
+- `0.12.0` **采集箱收尾（回收站/撤销/pin/重命名/工作区过滤/清理过期/C# 编译校验）**：采集箱行操作补齐 `✎ 重命名 · 📍/📌 固定 · 插入 · 删除`，删除可撤销；回收站视图（`trash=1`，恢复/彻底清理）与「清理过期」（未固定过期项 → 回收站）；插入成功后行标「已插入」；host 在 `agent/pre-step` 缓存 `sessionId → cwd`，`GET /api/captures` 未带 workspace 时自动按会话工作区过滤；新增 `POST /api/captures {action:'purgeExpired'}`；新增 `scripts/capture-demo.mjs`（无 Unity 自检采集通道）与 `scripts/check-unity-capture.ps1`（用 Unity 自带 Roslyn 离线编译 C#，已验证 Unity 2022.3 编译通过，16896 bytes）。测试 host **384** / client **100** 全过。⚠️ host 需重启。
+
+- `0.11.3` **采集箱 + Unity 采集包（v1）**：规格见 [docs/capture-box-spec.md](docs/capture-box-spec.md)。① dock 改为 `[绑定][Unity 状态开关][采集模式][采集箱][工具][Skill]`，旧的 Game/Scene/选中/快照/序列化/Console 那排移除；② 采集箱面板：搜索、时间范围（默认 30 分钟内，按工作区记忆，可选 30m/5h/今天/本周/7天/7天以前/全部）、标签三态与 Ctrl/Shift 手势、行选中手势、双击插入、逐条插入 / 合并插入（bundle md）、批量软删除、回收站清理、过期标记、时间倒序、占用统计；③ host：CaptureItem 存储（同 hash 去重、软删/恢复/彻底清理/统计、按工作区过滤）+ `/api/captures` + 采集通道 `POST /api/capture`（文本/图片 base64 落盘到 `<workspace>/.dsh/unity-captures/`，自动 kind 内置标签与时效）；④ 插入走宿主 `conversation.input.shell(sessionId).addFiles`（原生内联引用 chip），seam 缺失明确报错；⑤ Unity 采集包 [unity-package/com.dsh.unity-capture](unity-package/com.dsh.unity-capture/README.md)：Console/Hierarchy/Game/Scene 菜单，自带 kind/标签，安装脚本 `scripts/install-unity-capture.ps1`。测试 host **383** / client **95** 全过。限制：无法读/删草稿内单个 chip；Console 选中项依赖 Unity 内部 API（当前发送最近错误/警告）；Game 视图截屏为相机 RT 渲染。⚠️ host 需重启。
+
+- `0.10.0` **Skill 面板（工具/Skill 双 tab）**：① host `skillPanel()` 读 `ctx.skills.list()`，按来源分组（全局 `~/.dsh/skills` / 项目 / 其它 / 虚拟），字段含 name/description/whenToUse/path/provider/modelInvocable/hidden/tags；② `hiddenSkills` 持久化，`agent/pre-step` 监听对 `source.kind === 'skill-catalog'` 的 user 消息做**行级过滤**（只影响模型 `<available_skills>` 目录；不改 `source.entries`，避免 tool-skill 每步重发目录）；`skill` 工具与 `/技能名` 手势不受影响；③ 复用彩色标签（`skillTagMap`/`skillGroupTagMap`）与批量开关/批量标签接口；④ client 浮窗加 **「工具 | Skill」tab**，Skill 侧复用筛选/点选/Ctrl/Shift/批量标签/吸顶吸底，行内显示名称/描述/来源路径/「仅用户」标记，每行「添加」按钮 = 复制 `/技能名 `（composer 无公开写入 seam，已实测 `ui-conversation` 的 draft editor 为 package-internal）。测试 host **370** / client VM **88** 全过。⚠️ host 需重启 `dsh web`。限制：skill 使用频率无法统计（`skill` 是 DSH 自己的工具）；对已发布的历史目录消息不生效，只影响之后新发出/更新的目录。
+
+- `0.9.5` **标签胶囊 = 多选可见性开关**：点击标签胶囊切换启用（**可多选**），启用即**勾选（unhide）**该标签覆盖的工具（工具标签 ∪ 组标签）；取消某个标签时，取消勾选（hide）它覆盖、且不再被其它启用标签覆盖的工具（并集语义）。host `setToolHidden` 支持 `names` 批量；受保护工具仍拒绝隐藏。行选择手势（单点 / Ctrl / Shift）与「设为标签 / 移除标签」保留（选择 ≠ 显示）。测试 host **365** / client VM **82** 全过。⚠️ host 需重启 `dsh web`。
+
+- `0.9.4` **面板选择手势 + 批量标签 + tooltip 精细（含 0.9.3）**：① 悬浮名称 = 完整名字；悬浮描述前缀 = 完整描述 + 参数名 + 声明体积（host 的 `toolPanel` 补 `params`）。② 标签胶囊语义改为**勾选带该标签的工具**（不再当筛选；文字筛选仍保留：未命中变灰排后、命中片段高亮）。③ 行选择：点击单选、Ctrl/Cmd 点切换、Shift 点区间连选，选中行蓝底高亮；选中后底部出现「已选 N · 设为标签 · 移除标签 · 清空」。④ 批量标签走 host 新增 `setToolTagsMany` + HTTP `setTagsMany/untagMany`。测试 host **365** / client VM **82** 全过。⚠️ host 需重启 `dsh web`（client 刷新页面）。
+
+- `0.9.2` **面板修正（重启后 umcp 丢失 / 提示不对 / 底栏被压出界）**：① 重启后持久化绑定仍在、但原生工具不会自动重建（v0.5.0 只在 bind 时注册）→ `start()` 增加 `rehydrateNativeTools()`（按每个持久化绑定 ensureInit→listTools→refreshCustomTools→syncNativeTools）；`toolPanel` 的 Unity MCP 组改为直接从 `client.tools` 补，不再依赖注册表是否已重建。② dock 容器上残留的 v0.7 长 tooltip（「颜色=agent 是否看得到」）换成短文案。③ 浮窗布局：`toolsList` 改 `flex:1 + minHeight:0 + overflow:auto`，头/脚 `flex:0 0 auto`，pop `overflow:hidden` —— 底部按钮不再被压出界。④ 组行新增「选中 ≈ X 字符」合计（当前可见工具的声明体积）。host **365** / client **82** 全过。⚠️ 重启 `dsh web`。
+
+- `0.9.1` **工具面板 v2（标签 / 分组 / 筛选 / 勾选隐藏）**：按用户规格实现——上「彩色标签胶囊（可多选筛选，选中排前；＋标签新建）」、中「筛选栏（工具名/描述/标签）+ 标签编辑条」、下「按来源分组（Unity MCP / unity-pool / 其它 DSH 工具）」。工具行与组行都有「标签」编辑按钮并展示 chips，组行可批量隐藏/显示；行勾选 = 隐藏/显示（受保护工具置灰带 🔒，服务端同样拒绝）。host 新增 `toolPanel(sessionId)`（来源 = 宿主 `tools.schemas()`，含 unity-pool 自身与其它插件工具，按来源分组 + 声明体积 + ×N 使用次数）、标签 CRUD 与 `toolTags/toolTagMap/groupTagMap` 持久化；`GET /api/tools?view=panel`、`POST` 新增 `addTag/removeTag/setTags`。验证：host **365 项**、client VM **82 项**全过。⚠️ host 需重启 dsh web；真实鼠标交互（筛选/点击）建议刷新页面后人工看一眼。
+
+- `0.9.0` **隐藏工具 + 保护注册表（host/API 先落地，面板 v2 UI 下一批）**（2026-11-04 用户要求「给一个注册表：所有模式禁止隐藏 pwsh/read，PTC 模式禁止隐藏 PTC 工具」）：① **保护注册表** `BUILTIN_PROTECTED_TOOLS` = `pwsh/bash/read/read_image/write/edit/glob/grep/run_code`（把配置改回来的最小闭环），可用 `protectedTools` 追加；`hide` 命中保护表直接 400（`受保护、不能隐藏`），状态加载与装配过滤也会强制剔除，防手改状态自锁。② **全局隐藏集合** `hiddenTools`：`hide` → 不注册 `umcp_*` 声明（注册级）+ 装配时从 `assembly.tools` 剔除（覆盖 unity-pool 自身与其它插件工具）；`unhide`/`resetHidden` 恢复。③ **装配过滤**：注册 `system-prompt/assemble` 监听（v0.5.9 删过的钩子以「隐藏工具」用途回归，无采集副作用），改 payload 后 `next()` 委派；受保护工具永不剔除。④ API：`POST /unity-pool/api/tools {action:'hide'|'unhide'|'resetHidden', name?}`；`toolManager` 每工具带 `hidden` 与 `hiddenCount`，`exposed` 已排除隐藏项。验证：smoke-test-v2 **360 项全过**（+4：hide 生效/受保护拒绝/装配剔除并保留受保护/resetHidden）。⚠️ 意图：像「只需 umcp_execute + pwsh + read」时把 `unity_pool_*` 与长尾 `umcp_*` 隐藏，前缀从十几 K 降到几百 tokens；面板 v2（标签胶囊/分组/筛选/勾选 UI）随后接上。⚠️ host 改动需重启 `dsh web`。
+
+- `0.8.1` **声明瘦身第二刀：参数说明关闭 + 描述 120**（用户确认「干了」，并追问能否用 YAML）：`nativeToolSchema: compact` 下参数只保留 **name / type / required / enum**（`description` 全部去掉）；`nativeToolDescChars` 默认 **300 → 120**（官方/自定义统一）。实测 8081 的 55 个工具：声明 **61,032 字符 ≈ 14,000 tokens → 24,035 字符 ≈ 5,513 tokens（-61%）**，其中参数段 39,953→17,900（-55%）、描述 13,022→6,135。**enum 必须保留**：25 个枚举参数（最大 `manage_physics.action` 21 个取值）删掉会让 action 参数无法调用；保留成 `enum` 字段只多 ~2K 字符。丢失的参数说明由 `unity_pool_tool(name)` 按需补回。⚠️ **不能用 YAML**：原生工具声明是协议层的 JSON Schema（请求 `tools` 字段），宿主按 JSON Schema 校验/序列化；YAML 只有在「给模型读的说明文本」场景才可能更省（现在 `unity_pool_tool` 输出 JSON，需要的话可加 YAML 形态）。验证：smoke-test-v2 **356 项全过**（+2：compact 只留类型/无说明、enum 保留（string/number）与复杂参数降级）；client-vm-smoke 87 项全过。⚠️ host 改动需重启 `dsh web`。
+
+- `0.8.0` **工具管理升级：去样板 + 可见性勾选 + 使用频率 + 按需精读**（2026-11-04，用户看面板后提的四个点：①「去样板可以先做」②「参数/enum 不抽出来的话是什么」③「自定义描述 120 就够，XPath 规则按需取」④「面板要能选让 agent 看到哪些工具，最好记使用频率」）。依据是对 8081 真实 55 个工具做的声明体积测量与 k-means 聚类（脚本留在临时目录可复跑）：基线 **61,032 字符 ≈ 14,000 tokens/步**，其中**参数 JSON 65.5%**、描述 21.3%、**逐工具样板 13.2%**；25 个枚举参数共 2,047 字符（24 个互不相同的集合，无法去重，但保留成 `enum` 字段只要 ~521 tokens）。
+  - **① 去样板（-13.2%）**：`_registerNativeTool` 不再拼「（unity-pool 原生代理 <服务>：…）」「调用前需先用 unity_pool_bind…」——这些信息 `<unity_pool_guide>` 已统一说明；仅保留「★本工程自定义工具：」标记（7 个工具 ~70 字符）。省 **8,057 字符 ≈ 1.8K tokens/步**。
+  - **② 可见性勾选（新）**：`setToolAllowlist` + 面板勾选框 = 逐工具决定「让 agent 看到哪些工具」（注册成 `umcp_*` 声明 vs 从声明里裁掉、仍可 `unity_mcp` 代理调用）。覆盖集合**按服务持久化**到 `unity-pool-state.json` 的 `toolAllowlist`，`effectiveAllowlist()` 优先于配置 `nativeToolAllowlist`；勾选即时 `syncNativeTools` 重建声明。空集合按「全部」处理（不会一个都看不到）。
+  - **③ 使用频率（新）**：`proxyMcp`（`unity_mcp` 与 `umcp_*` 共用入口）累加 `serviceId → tool → {count,lastAt}`，2s 节流落盘 + `stop()` 尾巴补写；面板每行显示 `×N`，tooltip 带最近一次时间——按「用得多 + 声明小」决定暴露哪些。
+  - **④ 声明体积拆分（新）**：`toolManager` 每工具给 `declDescChars`/`paramChars`/`enumChars`/`declChars`，汇总 `declTotalChars`/`declExposedChars`/`declTokensEstimate`（4.36 字符/token 粗估，与实测对齐）；面板行内显示「描述 X / 参数 Y」，汇总显示「已暴露 N 个 · 声明 ≈ X 字符（≈ Y tokens）」。用户提的「全量加载时面板意义不大」→ 现在面板主语义是**可见性 + 数据裁剪**，不再依赖 242K 清单的裁剪颜色。
+  - **⑤ `unity_pool_tool`（新工具）**：声明变精简后按需精读——`unity_pool_tool(name)` 返回完整 `description + inputSchema`（预算 `toolDetailMaxChars`=8000，超截断标注、未知工具给相似名）；`unity_pool_tool()` 回名字 + 一行描述 + `exposed` + `usage`。配套配置 `nativeToolDescChars`（原生声明描述上限，默认 300）。
+  - **验证**：smoke-test-v2 **355 项全过**（+20：描述去样板/正文=原描述/声明体积拆分与合计/enum 单列/使用频率累加·未用为 0·持久化/allow·deny·setAllowlist·resetAllowlist·空集合=全部/原生注册随可见性增减/覆盖集合持久化/unity_pool_tool 清单·详情·未知工具/HTTP allow+resetAllowlist/注册 10 个工具）；client-vm-smoke **87 项全过**（勾选 deny → 行标「已裁剪」、×N 使用次数、描述·参数·声明汇总、全部暴露、拖拽、置顶、默认顺序）。⚠️ host 改动需重启 `dsh web`，client 刷新页面即生效。
+
+- `0.7.1` **工具管理补「每个工具的介绍长度」**（2026-11-04 用户看面板后提「大概还要每个工具的介绍长度」）：`toolManager` 每个工具加上 `descChars`（description 原始字符数，按码点计，与注入文本一致）与 `entryChars`（该条目在清单文本里占用的字符数 = 到下一个工具起点），并在视图顶层给 `descCharsTotal`（描述合计）。面板每行在名字右侧显示「描述 1.2K」，悬浮提示补「描述 N 字符 · 条目共 M 字符 · 清单起始位置 X」，汇总行补「描述合计 X」——一眼看出 242K 字符的清单里描述占多少、哪条描述最吃头部窗口。**另外解决「全是 0」的误导**（用户实测反馈）：`descChars` 由 host 计算，host 未重启而 client 已刷新时会缺失 → 现在视图带 `pluginVersion`（`PLUGIN_VERSION`），旧 host 下每行显示「描述 —」并给出黄色提示「宿主是旧版本…重启 dsh web」，标题悬浮也显示 host 版本，不再把「host 没重启」误读成「描述长度真是 0」。验证：smoke-test-v2 **328 项全过**（+3：每工具 descChars（含 gfind 精确值）/描述合计等于各项之和/entryChars 存在）；client-vm-smoke **84 项全过**（+3：行内「描述 N」、浮窗「描述合计」、旧 host 显示「描述 —」+ 重启提示）。⚠️ host 改动需重启 `dsh web`，client 刷新页面即生效。
+
+- `0.7.0` **工具管理（输入框上方「采集」右侧「工具」面板）**：用户需求「用颜色区分 agent 是否能看到该工具（按 dsh 的注入裁剪规则），可拖拽调整顺序、或点击升到顶部」。判定口径 = 宿主 `dsh-compaction-tool-result-pruner`：MCP 工具清单是**工具结果**，在上下文压力下超过 `thresholdChars`（默认 8192 字符）只保留头部 `headChars`（4096）+ 尾部 `tailChars`（1024），中段整段省略 → 面板按每个工具在清单 JSON（与 `unity_pool_bind` 返回的 `tools` 段同形）里的**起始字符位置**判定：绿=`head`（看得到）、黄=`tail`（仅尾部保留）、灰=`cut`（被裁剪，看不到）。
+  - **① 宿主**：新增 `toolManager(sessionId)`（清单 + 位置 + 可见性 + 生效预算）、`setToolOrder(sessionId, {action:'reorder'|'promote'|'reset', order?, name?})`、`GET/POST /unity-pool/api/tools`；预算优先读宿主 `toolResultPruner.config`（`ctx.get('toolResultPruner')`），宿主未组合时用配置 `toolListThresholdChars/toolListHeadChars/toolListTailChars`（默认 8192/4096/1024）。
+  - **② 顺序生效范围**：`orderTools` 改为「服务端原序（`client.toolsRaw` 新增）→ 自定义工具优先 → **用户顺序**」，`bind` 的 `tools`、`view.tools.names`、`umcp_*` 注册顺序、`unity_pool_status` 工具名速查、未知工具错误里的可用工具名统一走它；顺序**按服务**持久化到 `unity-pool-state.json` 的 `toolOrders`（多会话共享、重启保留）。`reset` 回到「自定义优先 + 服务端原序」（因此单独留存 `toolsRaw`，不能用已被重排过的 `client.tools` 当基准）。
+  - **③ 客户端**：dock 的「采集」旁新增「工具」按钮，点开浮窗列工具行——左侧色条 = 可见性、`★` = 本工程自定义工具、右侧显示起始字符位置与「可见/尾部/被裁」；支持 **HTML5 拖拽排序**（松手即 `POST reorder`，乐观更新 + 服务端回写）、**行尾 ↑ 一键置顶**（`POST promote`，落进头部窗口）、「刷新」「恢复默认」；顶部写明规则与预算（`tool-result-pruner` + 上限/头部/尾部），未绑定时给出「先绑定实例」提示；点击浮窗外自动收起。
+  - 验证：`scripts/smoke-test-v2.mjs` **325 项全过**（+17：未绑定提示/预算优先读宿主 pruner/默认顺序/每个工具带位置与可见性/位置递增/超预算判 pruned 且可见与被裁并存/置顶后排第一且变 head/view.tools.names 同步/置顶后 managed/reorder 生效/忽略未知与重复名并补全/reorder 后持久化到新池/无 pruner 时 source=config 与默认值/reset 恢复默认/未知操作报错/未绑定调整报错/HTTP GET+POST）；`scripts/client-vm-smoke.mjs` **81 项全过**（+13：「工具」按钮/打开走 GET/浮窗写明规则与预算/6 行可拖拽/可见性文字/绿灰配色/★标记/↑ 走 promote/置顶后排第一且变可见/拖拽走 reorder（完整顺序）/「恢复默认」按钮与请求/未绑定提示）。⚠️ 宿主改动需重启 `dsh web` 生效，客户端刷新页面即生效。
 
 - `0.6.0` **原生工具白名单（`nativeToolAllowlist`，收窄每轮上下文）**：`nativeToolsEnabled` 默认把所有 MCP 工具注册成 `umcp_<原名>` 原生工具，工具多时（实测 57 个）每轮固定吃 ~14K tokens schema。新增 `nativeToolAllowlist`（MCP 原名数组，不含 `umcp_` 前缀）：非空时 `syncNativeTools` 只注册白名单内工具，**列表外工具仍可经 `unity_mcp(tool=..., params=...)` 代理按需调用**（能力不减，只是不在上下文里常驻）；空数组（默认）= 全量注册，保持 v0.5.0 行为，删掉该配置即回滚。`view.rules.nativeToolAllowlist` 同步暴露，便于核对当前收窄结果。本机已按「unity 预设收口」配了 11 个高频工具（gfind/gset/gcall/gmouse/execute_code/manage_scene/read_console/manage_prefabs/ui_snapshot/project_search/batch_execute）。测试：smoke-test-v2 扩到 **305 项全过**（+7：空数组=全量旧行为/config 默认空/只注册列表内/列表外不注册/view.rules 暴露/列表外仍可代理调用/stop 无残留）。
 
@@ -244,3 +321,64 @@ node "C:\Users\Landrom\dsh-unity-pool\scripts\smoke-test-v2.mjs"   # 305 项：m
 - `0.4.1` **工具列表随时可得 + 未知工具错误自描述 + 客户端两处开关同源**（源于「重命名健康度构成面板多文本组件」会话复盘：二次绑定拿不到列表 → Agent 盲猜 `read_editor_state` → Unknown tool 空转；用户实测头部面板与输入条 dock 两处开关不同步）：① `unity_pool_bind` **每次绑定都返回该服务最新 `tools`**（同服务重复绑定也重拉 tools/list 保持动态工具集合新鲜；拉取失败回退上次缓存并附 `toolsError`）；② `unity_pool_status`/view 新增**工具名速查 `tools: {serviceId, count, names}`**（未绑定为 null）；③ `unity_mcp` 收到 **Unknown tool 错误时自动附带当前可用工具名列表 + 相似工具名提示（Levenshtein）+ unity_pool_state 指引**；④ 系统提示指南/工具描述/README 同步（含「查编辑器状态用 unity_pool_state，不要猜 MCP 工具名」）；⑤ **客户端共享状态源**：头部「Unity」面板与输入条 dock 不再各自 useState + 各自轮询（面板不轮询、dock 5s 轮询 → 一边切换另一边最多延迟 5s、面板要重开才刷新），改为模块级 pub-sub store（按 sessionId 分槽，两处组件订阅同源）——任何一处切换成功立即写 store 广播、两处即时同步，5s 轮询仅作外部变化兜底，store 级 `switchSeq` 过期保护（仅用户切换递增；读取刷新互不干扰——避免「两组件轮询竞争使 dock 首次加载永远失败、开关条消失」的实测事故）防止在途旧快照覆盖新切换；⑥ **胶囊绑定态自动同步**：store 扩展存精简绑定信息（{serviceId, instanceId, instanceName, serviceName, alive}），胶囊 chip 的名字/颜色优先从 store 读；胶囊增加 5s 轻轮询（带 seq 过期保护）——agent 工具调用 bind/unbind、其它标签页的变化 ≤5s 自动反映，面板内点锁定/解绑即时更新；⑦ **面板锁定并行化**：「锁定」按钮普通绑定失败且错误含「已被会话锁定」时**自动以 force=true 重试一次**（并行开发是插件设计常态），成功即锁定、失败才提示「强制锁定失败」；⑧ **旧轮询快照不覆盖新切换**（修复「开关过一会自己关掉」）：`refresh`/`post` 响应里的 state 写入 store 前检查 `switchSeq`（请求发出期间若有用户切换则旧快照只更新 binding、不覆盖 state；`storeSet` 的 state/binding 参数支持 undefined=保留）。测试：host smoke **131 项全过** + client VM 冒烟扩到 **30 项全过**（`scripts/client-vm-smoke.mjs`：dock 切总开关 → 面板即时变、面板切子开关 → dock 芯片即时变、外部解绑 → 胶囊自动变回 Unity、外部绑定 → 胶囊自动恢复实例名、dock「未绑定 Unity」文本同步、面板点锁定/解绑 → 胶囊即时变、**并行锁定（被占用实例自动 force 重试）**、**旧轮询快照晚到不覆盖新切换**、sessionId 隔离）。
 - `0.4.2` **状态开关按会话独立 + 未绑定可切**（用户指出「开关全会话共享，却只有绑定会话能控制 → 不成交互闭环」）：① **开关 per-session**：`stateSwitchesBySession` 按 sessionId 持久化（`{ [sessionId]: {key: bool} }`，含"关"），生效值 = 配置默认 ← 旧全局层 ← 本会话覆盖；`stateCarryEnabled`/`collectState`/`stateContextText`/注入/`view.state` 全部按会话读开关——每个会话的「控制 → 采集 → 注入 → 感知」全链路闭环，互不干扰；`/api/state-switch` 的 sessionId 改为必填（缺省 400）；`/api/config` 返回全局默认层（配置 + 旧全局 base）；② **旧版全局平铺 `stateSwitches` 自动迁移**为全局默认层（base），未切换过的会话继承它，升级不丢设置；③ **未绑定 Unity 可切开关**（预配置）：dock 总开关/子项不再 `disabled:!bound`，未绑定灰显提示「未绑定 Unity，绑定后生效」，绑定后立即生效；子开关仍受总开关 gate（总关时禁用）；头部面板本来就可切，补文案「开关按会话记忆」；④ 诊断 `switchLog` 记录 sessionId。测试：host smoke 扩到 **166 项全过** + client VM 冒烟扩到 **31 项全过**（含 per-session 隔离、未绑定可切断言）。
 - `0.5.0` **原生工具注册（Claude 式工具清单）**（源于「将车身总拼岛迁移A岛界面任务」会话复盘：code 预设下模型只能经 `run_code` 调 `tools.*`，绑定脚本打印子集且字段取错 → 上下文没有工具清单 → 盲猜 `find_objects` → Unknown tool 空转；Claude 侧是 MCP `tools/list` 全量原生注入，天然有清单）：① 绑定成功后把该服务的 MCP 工具**动态注册为 DSH 原生工具 `umcp_<工具名>`**——模型上下文直接可见全部工具名/描述/参数并原生调用（`execute` 统一转发 `proxyMcp`，未绑定报错/实例激活/忙等待/未知工具提示全复用）；code 预设的 `tools:sdk` 声明 / native 预设的工具 schema 都会列出；② 配置 `nativeToolsEnabled`（默认开）/ `nativeToolSchema`（`compact` 默认：基础标量类型 + description、复杂/嵌套参数不展开省上下文；`full`：完整 inputSchema 逐级映射，与 Claude 注册 MCP 工具一致）；③ 注册键=服务（`syncNativeTools` 先注销旧注册再全量重注册），跨服务同名工具后绑定者接管，**解绑收敛**（服务不再被任何会话绑定时注销该服务 `umcp_*`，手动解绑与归档自动解绑共用；仍有会话绑定则保留），`stop()` 全量注销（`tools.register` 返回的 disposer）；④ 工具集合动态变化（Unity 注册/注销、`manage_tools` 开关）在 bind / `unity_mcp` 重拉 `tools/list` 时同步刷新；⑤ `view.nativeTools` 按服务返回已注册摘要（count/names），view.rules 暴露开关与形态。**边界与成本（实测）**：compact 57 工具 ≈ 14K tokens/轮、full ≈ 20K tokens/轮（固定输入，DeepSeek 缓存友好）；工具数受「跨服务同名接管」限制为并集（不会 57×服务数）；同服务多会话并发绑定/解绑安全（注册同步幂等、路由按会话绑定不交叉）；未绑定会话可见 `umcp_*` 但调用报「未锁定」；首次绑定 tools/list 拉取失败时本次不注册（回退缓存，下次成功绑定/重拉自动注册）。**（v0.6.0 补：这条 14K tokens/轮 就是 `nativeToolAllowlist` 的动因——不想常驻就配白名单，列表外仍可 `unity_mcp` 代理调用。）** 测试：host smoke 扩到 **190 项全过**（+18：绑定注册/compact 标量保留+复杂不展开/full 完整 schema+顶层 required/未绑定报错/已绑定转发/HTTP nativeTools 摘要/stop 注销/跨服务同名接管/解绑收敛×3/同服务两会话并发绑定解绑/禁用不注册）。
+
+
+
+
+
+
+## 变更 0.12.20–0.12.25（采集箱收口）
+
+- 时间范围改为自定义主题下拉（亮/暗主题跟随 CSS token），修复原生 select 在白/黑主题下白底白字；
+- 采集项标签编辑：行内 🏷 编辑用户标签，内置标签只读保留（action: tags）；
+- 快捷键：面板打开且焦点不在输入框时，Ctrl+A 选中筛选结果、Enter 插入选中、Esc 关闭；
+- 回收站单条彻底删除（action: purgeOne，记录+文件），批量软删加确认；
+- 插入通道：ctx.inject(['conversation']) 动态注入 + 插入时惰性解析（修复 apply 时服务未注册）；失败降级复制 @路径；
+- 缩略图：GET /unity-pool/api/capture-thumb 返回 ≤3MB 图片 dataUrl，列表行显示缩略图；
+- 软删 >7 天统计（trashOldCount/Size）并提示清理；文件丢失标记 missing；
+- 持久化修正：时间范围按绑定工程工作区记忆（不再写空 workspace），pin 不受时间筛选影响，彻底清理真删文件。
+
+
+## 0.12.30 发送后胶囊悬停预览
+
+- 发送后的采集文件胶囊改为自定义 user-text 节点（key=capture），悬停显示标题/路径/原文摘要（≤4000 字）或图片（≤3MB，dataUrl）；
+- 新端点 GET /unity-pool/api/capture-preview?id=|path=（只允许采集目录内文件，路径越权拒绝）；
+- 点击胶囊复制 @路径（1.2s 反馈）；输入框内仍为原生胶囊（行为不变）。
+
+
+### 0.12.31 跨工作区路径
+
+- 采集胶囊的 ref/clipboardText 改为绝对路径（相对路径会按采集项 workspace 补全）：发送后点击胶囊、侧边栏打开文件不再依赖 DSH 会话工作区（修复「文件不存在，可能已被移动或删除」）。
+- 用户消息规则同时兼容绝对/相对 .dsh/unity-captures/*.md；capture-preview 用归一化路径匹配采集项。
+
+
+## 0.13.0 剪切板面板
+
+- dock 新增「📋 剪切板」胶囊（条数徽标）；面板三段式：搜索/类型筛选（全部/文本/图片/链接）/读取系统剪贴板 → 历史列表（固定/删除/双击复制）→ 复制选中/批量删除/清空未固定/自动捕获开关/占用。
+- 捕获：DSH 页面内粘贴自动入库（文本/图片，可关）；「读取系统剪贴板」走 host PowerShell Get-Clipboard 一次性读取（无后台轮询）。
+- 存储：与采集箱同一 state（clipboard 字段），hash 去重（hits 计数），上限 200 条 / 2MB（默认，config: clipboardMaxEntries/clipboardMaxBytes），超出删最旧未固定项；图片落盘 <workspace>/.dsh/unity-clipboard/。
+
+
+### 0.13.1 剪切板插入输入框
+
+- 底部新增「胶囊|文本」分段选择 + 「插入(n)」：胶囊=先把文本物化为 .dsh/unity-clipboard/*.md 再 addFiles 原生引用胶囊；文本=走宿主 insertQuote 插入为原子引用块；图片只支持胶囊。
+- host 新增 clipboard action materialize（text/link → .md，已有图片直接返回路径）。
+
+
+### 0.13.2 工具面板分组与勾选态
+
+- 工具面板不再只有「Unity MCP / unity-pool / 其它 DSH」三组：按来源/工具族拆组（unity-pool、Unity MCP、每个 mcp__<server>__*、任务单、子代理/工作流、技能/插件、会话/调度、视觉、网页、文件/执行），未知按名字首段归入「其它插件 · <前缀>」。
+- 勾选（可见）的工具/采集行加绿色描边区分，隐藏行保持降透明度；按「颜色只上边框、文字跟随系统」政策实现。
+
+
+## 0.13.3 架构迁移：剪切板迁入 dsh-toolbox
+
+- 剪切板 host 从 unity-pool 迁到 dsh-toolbox（`/toolbox/api/clipboard`，状态 `~/.dsh/toolbox-state.json`）；首次启动一次性导入旧 `unity-pool-state.json` 的 clipboard 与 clipboardPrefs。
+- UI 不变：dock 仍是原四个入口，剪切板面板与交互不变，仅请求地址改为 toolbox；旧 `/unity-pool/api/clipboard` 暂时保留（后续阶段删除）。
+- 测试：scripts/toolbox-smoke.mjs（7 项）。
+
+## 0.13.4 迁移续：预览/缩略图迁入 toolbox
+
+- `/toolbox/api/capture-preview` 与 `/toolbox/api/capture-thumb` 由 dsh-toolbox 提供（只读按路径，仅允许 `.dsh/unity-captures/`）；unity-pool 客户端已切换，UI 不变。
+- toolbox 0.3.0：旧剪切板状态导入加一次性标记 `legacyImported`，清空历史后重启不会重复导入。
+- 测试：toolbox smoke 12 项（ping/导入/去重/固定/物化/清空/二次启动/预览/越权拒绝/缩略图）。

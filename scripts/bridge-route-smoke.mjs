@@ -1,0 +1,113 @@
+// 桥接 / 内嵌窗 host 侧路由冒烟（纯 node，不起 dsh web）。
+//
+// 覆盖：
+//   1. 未桥接时 Unity 投递被拒（409 no-bridge，不静默吞）
+//   2. acquire 后可投递；非持有窗口（windowId 不符）拉不到队列 —— 同会话多窗口不重复消费
+//   3. ack 出队；重复 ack 不报错
+//   4. 同 windowId 换绑会话 → 旧会话自动释放
+//   5. 投递目标是"最近心跳"的桥接会话
+//   6. openEmbed / closeEmbed 记录
+import { createComposeHub } from '../lib/compose.mjs'
+import { createComposeHttp } from '../lib/compose-http.mjs'
+
+let failures = 0
+function check(name, cond, detail) {
+  if (cond) console.log('  OK ' + name)
+  else { failures++; console.log('  FAIL ' + name + (detail !== undefined ? '  → ' + String(detail).slice(0, 300) : '')) }
+}
+
+const hub = createComposeHub()
+
+async function readJson(req) {
+  return req.__body || {}
+}
+
+function makeReq(method, url, body) {
+  return { method, headers: { host: '127.0.0.1:3080' }, url, __body: body }
+}
+
+let lastStatus = 0
+let lastBody = null
+function respond(_res, status, obj) { lastStatus = status; lastBody = obj }
+
+const handle = createComposeHttp({ readJson, respond, hub })
+
+async function call(method, url, body) {
+  lastStatus = 0
+  lastBody = null
+  const handled = await handle(makeReq(method, url, body), {}, url.split('?')[0], new URL(url, 'http://127.0.0.1:3080'))
+  return { handled, status: lastStatus, body: lastBody }
+}
+
+// 1) 未桥接
+{
+  const r = await call('POST', '/unity-pool/api/compose', { text: '[unity:obj] A' })
+  check('未桥接：409 + no-bridge', r.status === 409 && r.body.error && r.body.error.code === 'no-bridge', JSON.stringify(r.body))
+}
+
+// 2) acquire + 只有持有窗口能拉
+{
+  const a = await call('POST', '/unity-pool/api/bridge', { action: 'acquire', sessionId: 's1', windowId: 'tab' })
+  check('acquire 成功', a.status === 200 && a.body.ok === true, JSON.stringify(a.body))
+
+  const sub = await call('POST', '/unity-pool/api/compose', { text: '[unity:obj] B' })
+  check('桥接后可投递', sub.status === 200 && sub.body.value.sessionId === 's1', JSON.stringify(sub.body))
+
+  const other = await call('GET', '/unity-pool/api/compose?sessionId=s1&windowId=embed-x')
+  check('非持有窗口拉不到队列', other.body.value.bridged === false && other.body.value.items.length === 0,
+    JSON.stringify(other.body.value))
+
+  const mine = await call('GET', '/unity-pool/api/compose?sessionId=s1&windowId=tab')
+  check('持有窗口拉到 1 条', mine.body.value.bridged === true && mine.body.value.items.length === 1,
+    JSON.stringify(mine.body.value))
+
+  const id = mine.body.value.items[0].id
+  const ack = await call('POST', '/unity-pool/api/compose/ack', { sessionId: 's1', ids: [id] })
+  check('ack 出队', ack.body.value.removed === 1, JSON.stringify(ack.body))
+
+  const again = await call('GET', '/unity-pool/api/compose?sessionId=s1&windowId=tab')
+  check('ack 后队列空', again.body.value.items.length === 0, JSON.stringify(again.body.value))
+
+  const ack2 = await call('POST', '/unity-pool/api/compose/ack', { sessionId: 's1', ids: [id] })
+  check('重复 ack 不报错', ack2.status === 200 && ack2.body.value.removed === 0, JSON.stringify(ack2.body))
+}
+
+// 3) 同 windowId 换绑会话 → 旧会话释放
+{
+  const b = await call('POST', '/unity-pool/api/bridge', { action: 'acquire', sessionId: 's2', windowId: 'tab' })
+  check('换绑成功', b.status === 200, JSON.stringify(b.body))
+  const st = await call('GET', '/unity-pool/api/bridge?sessionId=s1')
+  const held = (st.body.value.bridges || []).map(x => x.sessionId)
+  check('旧会话 s1 已被释放', held.indexOf('s1') < 0, JSON.stringify(held))
+  check('新会话 s2 在桥接表里', held.indexOf('s2') >= 0, JSON.stringify(held))
+}
+
+// 4) 最近心跳为投递目标
+{
+  await call('POST', '/unity-pool/api/bridge', { action: 'acquire', sessionId: 's3', windowId: 'embed-a' })
+  await call('GET', '/unity-pool/api/compose?sessionId=s3&windowId=embed-a') // 刷新 s3 心跳
+  const sub = await call('POST', '/unity-pool/api/compose', { text: '[unity:comp] C' })
+  check('投给最近心跳会话', sub.body.ok === true && sub.body.value.sessionId === 's3', JSON.stringify(sub.body))
+  const mine3 = await call('GET', '/unity-pool/api/compose?sessionId=s3&windowId=embed-a')
+  check('令牌落在 s3 队列', mine3.body.value.items.length === 1, JSON.stringify(mine3.body.value))
+  const s2q = await call('GET', '/unity-pool/api/compose?sessionId=s2&windowId=tab')
+  check('s2 队列没被污染', s2q.body.value.items.length === 0, JSON.stringify(s2q.body.value))
+}
+
+// 5) 内嵌窗记录
+{
+  const rec = hub.openEmbed('s3', 'embed-a', 'embed')
+  check('openEmbed 记录', Boolean(rec) && rec.windowId === 'embed-a', JSON.stringify(rec))
+  const v = hub.view()
+  check('view 带 embeds', Array.isArray(v.embeds) && v.embeds.some(e => e.windowId === 'embed-a'), JSON.stringify(v.embeds))
+  check('closeEmbed 删除', hub.closeEmbed('embed-a') === true && !hub.view().embeds.some(e => e.windowId === 'embed-a'))
+}
+
+// 6) 不拦其它路由（返回 false 交回主 handler）
+{
+  const r = await call('GET', '/unity-pool/api/status')
+  check('其它路由不被拦', r.handled === false, JSON.stringify(r))
+}
+
+console.log(failures === 0 ? '\nALL PASS' : '\nFAILED: ' + failures)
+process.exit(failures === 0 ? 0 : 1)
