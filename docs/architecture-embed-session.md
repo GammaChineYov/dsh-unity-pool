@@ -143,10 +143,59 @@ Unity 拖 Hierarchy 物体是**编辑器内部拖拽**，不产生 OS 级 drag�
 |---|---|---|
 | P0 | 删四箱 + 采集模式；废弃 dsh-toolbox | ✅ 完成 |
 | P1 | 桥接 + InputActions 注入通道；C# 右键（对象/组件/属性/资产）+ 截屏落盘 | ✅ 完成，已重启验收 |
-| P2 | 内嵌会话窗：host `/embed/open` 经 umcp 触发 + `DshEmbed.cs`（WebView2 反射 / Edge 降级） | 🟡 骨架完成；WebView2 需把 `Microsoft.Web.WebView2.*.dll` 放进工程 |
+| P2 | 内嵌会话窗：host `/embed/open` 经 umcp 触发 + `DshEmbed.cs`（WebView2 纯 P/Invoke） | ✅ 渲染打通（GUI 实测截图）；待接 dsh token |
 | P3 | 拖拽落点（Unity 接管 → 令牌） | 未开工 |
 
 ## 验收基线
 
 - 宿主：`node scripts/bridge-route-smoke.mjs` 18 项（未桥接拒绝 / acquire / 投递 / 持有窗口拉取 / 非持有窗口拉空 / ack / 重复 ack / 换绑释放 / 最近心跳 / 队列不串 / embed 记录 / close / 不拦其它路由）
 - 客户端：`node scripts/client-vm-smoke.mjs` 69 项全绿，含 6 项桥接行为（append→insertQuote、replace→setDraft、未桥接不消费、泵不渲染 UI、胶囊状态）+ 6 项 v0.16（点桥接先开窗、成功不占标签、失败回退、文案、release、轮询带 windowId）
+
+
+## 附：P2 真机验证结论（2026-11-20，Unity 2022.3.62f3c1 / Mono）
+
+batchmode 验不了视图创建（无窗口、消息循环不转），必须在有窗口的编辑器里跑。
+做法：测试工程 `C://Users//PC//dsh-embed-test`（同版本、apiCompatibilityLevel 对齐 P4）
+放一个 `[InitializeOnLoad]` 自测脚本（模板见 `scripts/gui-selftest/DshEmbedGuiTest.cs`）：
+加载后等 4s → `Open()` → 每 1s 抓 `DshEmbed.Probe()` 直到 ready/出错 → `CopyFromScreen`
+截 Unity 主窗口 → 写 `C://Users//PC//dsh-embed-report.json` → 退出。
+整轮跑批：`bash scripts/run-gui-embed-test.sh <tag>`。
+
+### 结论一：托管 WebView2 封装在 Unity Mono 下必崩（根因）
+
+| 实验 | 结果 |
+|---|---|
+| `CoreWebView2Environment.CreateAsync`（SDK 1.0.2210.55） | Unity 进程 **0xc0000374 STATUS_HEAP_CORRUPTION**（故障模块 ntdll，事件日志 1000/1001） |
+| 同上，换 SDK 1.0.4314.35（与本机运行时 157 匹配） | **同样崩** ⇒ 不是版本错配 |
+| 同进程只调 Loader 纯原生导出 `GetAvailableCoreWebView2BrowserVersionString` | ✅ `157.0.4341.60` ⇒ Loader / 原生路径没问题 |
+| 手工构造 vtable + `GetFunctionPointerForDelegate` 回调，直接调 `CreateCoreWebView2EnvironmentWithOptions` | ✅ 环境创建成功 ⇒ **坏的是 Mono「托管对象当 COM 回调」(CCW) 这条路** |
+
+结论：不要再用 `Microsoft.Web.WebView2.Core.dll`。托管 DLL 已从包里删除（-687 KB），
+`DshEmbed.cs` 全 P/Invoke。vtable 序号取自 `WebView2.h`（NuGet 自带）：
+
+```
+ICoreWebView2Environment : 3 CreateCoreWebView2Controller, 5 get_BrowserVersionString
+ICoreWebView2Controller  : 4 put_IsVisible, 6 put_Bounds, 24 Close, 25 get_CoreWebView2
+ICoreWebView2            : 5 Navigate
+```
+
+坑（都踩过）：回调里拿到的接口指针**必须先 `AddRef` 再投递到主线程**，否则回到主线程时
+指针已释放（表现为 `Marshal.ReadIntPtr` 读出 `0x2C7` 这种垃圾、随后 NRE）。
+
+### 结论二：承载窗口必须是「属于 Unity 主窗口的顶层弹出窗」
+
+| 承载方式 | 结果 |
+|---|---|
+| `WS_CHILD` 子窗口挂在 Unity 主窗口下 | ❌ 完全不显示：Unity 的 D3D11 flip-model 交换链把子窗口盖住，只剩编辑器底色 |
+| `WS_POPUP` + `owner = Unity 主窗口` + `WS_EX_TOOLWINDOW` | ✅ 正常渲染、贴着窗口矩形，任务栏不新增条目，随 owner 最小化/遮挡 |
+
+建窗时不带 `WS_VISIBLE`，随后 `ShowWindow(SW_SHOWNA)`：出现时不抢 Unity 焦点；
+**不要**用 `WS_EX_NOACTIVATE`（会连键盘一起收不到，dsh 输入框没法打字）。
+窗口被切走时由 `OnBecameInvisible` → `SW_HIDE`。
+
+### 结论三：内嵌窗要带 token
+
+WebView2 用独立 user-data 目录（`%TEMP%\dsh-webview2-<windowId>`），没有浏览器的 cookie。
+不带 `?token=` 只会渲染 `dsh web authentication required; reopen the URL printed by dsh web.`
+（这一步已实测复现）。host 的 `/embed/open` 支持 `body.token` 或环境变量 `DSH_WEB_TOKEN`，
+客户端从自身 `location.search` 取 token 一并提交。
