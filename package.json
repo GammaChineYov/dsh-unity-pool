@@ -1,6 +1,6 @@
 {
   "name": "dsh-unity-pool",
-  "version": "0.16.1",
+  "version": "0.17.0",
   "description": "Unity 服务池 + 会话桥接：Unity 内的对象/组件/属性/资产直接送进 dsh 输入框",
   "type": "module",
   "main": "lib/index.js",

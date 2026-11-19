@@ -193,9 +193,36 @@ ICoreWebView2            : 5 Navigate
 **不要**用 `WS_EX_NOACTIVATE`（会连键盘一起收不到，dsh 输入框没法打字）。
 窗口被切走时由 `OnBecameInvisible` → `SW_HIDE`。
 
-### 结论三：内嵌窗要带 token
+### 结论三：凭据用「现签会话 cookie」，不要抓 token（v0.17 定案）
 
 WebView2 用独立 user-data 目录（`%TEMP%\dsh-webview2-<windowId>`），没有浏览器的 cookie。
-不带 `?token=` 只会渲染 `dsh web authentication required; reopen the URL printed by dsh web.`
-（这一步已实测复现）。host 的 `/embed/open` 支持 `body.token` 或环境变量 `DSH_WEB_TOKEN`，
-客户端从自身 `location.search` 取 token 一并提交。
+不带凭据只会渲染 `dsh web authentication required; reopen the URL printed by dsh web.`（实测复现）。
+
+**为什么不能用 `?token=`**：dsh 的启动 token 是**每进程随机**的
+（`packages/client/connection/src/browser-auth.ts` 里 `PROCESS_LAUNCH_TOKENS` 是
+`WeakMap<object,string>`，32 字节 `randomBytes`，43 字符 base64url），只出现在启动打印的 URL 里。
+抓日志能吃，但 **dsh 一重启 token 就变**（2026-11-10 三端全 401 的同一个坑），内嵌窗跟着失效。
+
+**实际方案**：dsh 的浏览器会话 cookie 是用**持久化密钥**签的，密钥永久存在
+`$DSH_HOME/.credentials.yaml` 的 `records['client-connection/browser-session'].payload.secret`：
+
+```
+cookie 名 = 'dsh-auth-' + base64url(sha256(authority))
+cookie 值 = 'v1.' + base64url(JSON{v:1,authority,issuedAt,expiresAt})
+                + '.' + base64url(HMAC-SHA256(secret, body))
+```
+
+`lib/dsh-auth.mjs` 按这套规则现签一枚（29 天，dsh 上限 30 天），
+由同源路由 `GET /unity-pool/api/embed/auth?dshEmbed=&sessionId=` 先 `Set-Cookie` 再
+`302` 到 `/?dshEmbed=…`。WebView2 收到响应就把 cookie 存进自己的 profile，
+**跨 dsh 重启依然有效**，不需要 token、不依赖启动时序。
+
+> authority 取请求的 `Host`（如 `127.0.0.1:3080`），必须与 dsh 端算的一致；
+> payload 里的 `expiresAt - issuedAt` 超过 dsh 的 `cookieMaxAgeDays`（默认 30）会被判非法，
+> 所以用 29 天留余量。签发后本地先按 dsh 的 `authenticate()` 规则自检一遍再交给 Unity，
+> 免得窗口打开后又是那句 401。
+
+实测（本机 `_mini`，2026-11-20）：`GET /` 无 cookie = **401**；经 auth 路由拿 cookie 后
+= **200 / 42425 bytes** 真实首页；`scripts/dsh-auth-smoke.mjs` 24 项全绿（含真机校验）。
+
+`?token=` 保留为兜底：密钥读不到时 `/embed/open` 仍接受 `body.token` 或 `DSH_WEB_TOKEN`。
