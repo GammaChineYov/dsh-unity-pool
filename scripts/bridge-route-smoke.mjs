@@ -9,6 +9,7 @@
 //   6. openEmbed / closeEmbed 记录
 import { createComposeHub } from '../lib/compose.mjs'
 import { createComposeHttp } from '../lib/compose-http.mjs'
+import { pickComposeTarget } from '../lib/index.js'
 
 let failures = 0
 function check(name, cond, detail) {
@@ -103,7 +104,42 @@ async function call(method, url, body) {
   check('closeEmbed 删除', hub.closeEmbed('embed-a') === true && !hub.view().embeds.some(e => e.windowId === 'embed-a'))
 }
 
-// 6) 不拦其它路由（返回 false 交回主 handler）
+// 6) 投递目标校正（v0.17.6）：窗口里刚点「新会话」，Unity 报的还是旧 sessionId
+{
+  const now = Date.now()
+  const store = {
+    uiActive: new Map([['embed-a', { sessionId: 's-new', at: now }]]),
+    embedOwner: new Map([['embed-a', { project: '_P4_总装车间E线' }]]),
+  }
+  const view = { bridges: [{ sessionId: 's-new', windowId: 'embed-a' }], activeSession: 's-new' }
+  const ws = 'D:/Project/_P4_总装车间E线'
+
+  const a = pickComposeTarget(store, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: ws }, view, now)
+  check('页面自报新会话 ⇒ 改投新会话', a.sessionId === 's-new' && a.retargetedFrom === 's-old', JSON.stringify(a))
+
+  // 同一台 Unity 上另开了别的工程窗：窗口归属对不上就不能用它的自报
+  const view2 = { bridges: [{ sessionId: 's-old', windowId: 'embed-b' }, { sessionId: 's-new', windowId: 'embed-a' }], activeSession: 's-new' }
+  const b = pickComposeTarget(store, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: 'D:/Project/_Other' }, view2, now)
+  check('窗口归属工程不符 ⇒ 不按该窗校正', b.sessionId === 's-old' && !b.retargetedFrom, JSON.stringify(b))
+
+  const c = pickComposeTarget(store, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: ws }, view2, now)
+  check('归属相符 ⇒ 仍按该窗校正', c.sessionId === 's-new', JSON.stringify(c))
+
+  // 没带 windowId：报来的会话没人在接 ⇒ 投最近心跳，别让它躺在没人拉的队列里
+  const d = pickComposeTarget(store, { text: 'x', sessionId: 's-gone' }, view, now)
+  check('无 windowId + 旧会话无桥接 ⇒ 投最近心跳', d.sessionId === 's-new', JSON.stringify(d))
+
+  // 报来的会话确实有窗口在接 ⇒ 尊重它（多开窗口各自桥接）
+  const e = pickComposeTarget(store, { text: 'x', sessionId: 's-old' }, view2, now)
+  check('报来的会话有人接 ⇒ 不改', e.sessionId === 's-old' && !e.retargetedFrom, JSON.stringify(e))
+
+  // 自报过期（页面已关 / host 重启前）⇒ 不采信，退回本窗桥接
+  const stale = { ...store, uiActive: new Map([['embed-a', { sessionId: 's-stale', at: now - 6 * 60 * 1000 }]]) }
+  const f = pickComposeTarget(stale, { text: 'x', sessionId: 's-new', windowId: 'embed-a', workspace: ws }, view, now)
+  check('过期自报不采信 ⇒ 用本窗桥接', f.sessionId === 's-new', JSON.stringify(f))
+}
+
+// 7) 不拦其它路由（返回 false 交回主 handler）
 {
   const r = await call('GET', '/unity-pool/api/status')
   check('其它路由不被拦', r.handled === false, JSON.stringify(r))

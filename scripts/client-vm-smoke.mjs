@@ -119,6 +119,7 @@ let tagList = []
 let toolTagMap = {}
 let groupTagMap = {}
 let lastToolsBody = null
+let lastUiActiveBody = null // v0.17.6：内嵌窗自报「我在看哪个会话」
 const POOL_TOOLS = ['unity_pool_status', 'unity_pool_tool', 'unity_mcp']
 const captureItems = [
   { id: 'cap-new', kind: 'game', title: 'Game 截图', path: '.dsh/unity-captures/g.png', workspace: 'C:/w', tags: ['game', 'ui'], builtinTags: ['game'], createdAt: Date.now() - 60000, updatedAt: Date.now() - 60000, hash: 'c1', size: 2048, expiresAt: 0, pinned: false, deletedAt: 0 },
@@ -210,6 +211,11 @@ function servicesOf() {
 }
 function mockFetch(url, opts) {
   fetched.push(url)
+  // v0.17.6：内嵌窗「当前会话」上报（新会话没有 header 槽，dock 也要报）
+  if (typeof url === 'string' && url.includes('/unity-pool/api/ui-active')) {
+    lastUiActiveBody = JSON.parse((opts && opts.body) || '{}')
+    return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: lastUiActiveBody }) })
+  }
   if (typeof url === 'string' && url.includes('/unity-pool/api/dialog')) {
     if (opts && opts.method === 'POST') {
       const body = JSON.parse((opts && opts.body) || '{}')
@@ -415,6 +421,8 @@ const sandbox = {
   window: {
     __ModuleLoader__: { load: (x) => { mod = x } },
     getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    // v0.17.6：ui-active 上报靠 ?dshEmbed= 认「这扇窗」。默认空（普通标签）＝不上报，与线上一致。
+    location: { search: '' },
   },
   fetch: mockFetch,
   navigator: { clipboard: { writeText: (t) => { clipboardWrites.push(t); return Promise.resolve() } } },
@@ -467,6 +475,17 @@ const props = { sessionId: MOCK_SESSION }
 const dockTree = await settle(dock.Comp, props)
 const dockInputs = inputs(dockTree)
 check('P0：dock 已无采集模式 checkbox（四箱与采集模式全部移除）', dockInputs.length === 0, 'inputs=' + dockInputs.length)
+
+// ---------- v0.17.6：新会话（hero 页没有 header 槽）也要上报「我在看哪个会话」 ----------
+// 只挂 header 上报时，空白新会话里 host 仍以为窗口停在旧会话：标题不更新、Unity 拖拽投进旧会话。
+{
+  sandbox.window.location.search = '?dshEmbed=embed-w'
+  lastUiActiveBody = null
+  await settle(dock.Comp, { sessionId: 'sess-NEW' }, 2)
+  check('v0.17.6：dock 切到新会话即上报 ui-active', Boolean(lastUiActiveBody)
+    && lastUiActiveBody.ui === 'embed-w' && lastUiActiveBody.sessionId === 'sess-NEW', JSON.stringify(lastUiActiveBody))
+  sandbox.window.location.search = ''
+}
 
 let utTree = await settle(ut.Comp, props)
 // 打开面板（点击 chip）：open=true → effect 设 pos → 面板渲染

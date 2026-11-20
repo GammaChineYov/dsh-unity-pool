@@ -104,7 +104,9 @@ GET /unity-pool/api/session-state?ui=<windowId>&sessionId=<绑定值>
 POST /unity-pool/api/ui-seen { sessionId }  → 清未读
 ```
 
-每 2s 拉一次，线程池发请求，不占主线程。名字读不到一律保持原样，**不用 sessionId / cwd 冒充**。不要改成读页面 `document.title`，也不要自造 COM 回调进页面取值 —— 那条路会把编辑器打成堆损坏。域重载后 `titleContent` 不被序列化，所以标题与 phase 先持久化顶住，下一轮轮询校正。
+每 2s 拉一次，线程池发请求，不占主线程。`title` 三种取值要分清：`null` = 不知道在哪个会话（保持原样）；`""` = 知道会话但还没有名字（用兜底标题）；非空 = 会话名。**不用 sessionId / cwd 冒充**。不要改成读页面 `document.title`，也不要自造 COM 回调进页面取值 —— 那条路会把编辑器打成堆损坏。域重载后 `titleContent` 不被序列化，所以标题与 phase 先持久化顶住，下一轮轮询校正。
+
+「在哪个会话」由页面自报（`POST /ui-active`），上报点在输入条 dock —— 新会话页没有会话头部槽，只靠头部会漏报，表现为「标题停在旧会话、拖进去的引用跑进旧会话」。切会话立即报，之后 15s 心跳。
 
 ## 多窗口
 

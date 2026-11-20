@@ -265,7 +265,7 @@ namespace DshCapture
     public static class DshEmbed
     {
         /// <summary>本包版本（必须与 package.json 同步；dsh 侧据此判断 Unity 端代码新旧）。</summary>
-        public const string EntryVersion = "0.9.6";
+        public const string EntryVersion = "0.9.7";
 
         /// <summary>建窗与拿不到会话名时的兜底标题（Add Tab 菜单里也显示这个）。</summary>
         internal const string DefaultTitle = "DSH 会话";
@@ -371,6 +371,24 @@ namespace DshCapture
                 if (fallback == null) fallback = w;
             }
             return fallback != null ? fallback.SessionId : string.Empty;
+        }
+
+        /// <summary>
+        /// 「用户此刻在看的那扇内嵌窗」。只报 sessionId 不够：窗口里刚点「新会话」时，
+        /// _sessionId 要等下一发标题轮询（2s）才跟上，这几秒里的拖拽会投进旧会话的队列。
+        /// 带上窗口 id，host 就能按页面自报的当前会话定位（见 host 的 resolveComposeTarget）。
+        /// </summary>
+        public static string ActiveWindowId()
+        {
+            DshEmbedWindow fallback = null;
+            foreach (var kv in Windows)
+            {
+                var w = kv.Value;
+                if (w == null || string.IsNullOrEmpty(w.WindowId)) continue;
+                if (w.hasFocus) return w.WindowId;
+                if (fallback == null) fallback = w;
+            }
+            return fallback != null ? fallback.WindowId : string.Empty;
         }
 
         // ---- 契约：三个静态入口 ----
@@ -730,6 +748,9 @@ namespace DshCapture
         /// </summary>
         internal string SessionId { get { return _sessionId; } }
         string _windowId;
+        /// <summary>本窗在 host 侧的窗口 id（= 页面 URL 的 ?dshEmbed=）。投递时带给 host，
+        /// 让 host 按「这扇窗页面自报的当前会话」定位，而不是信 2s 前的标题轮询结果。</summary>
+        internal string WindowId { get { return _windowId; } }
         string _url;
 
         // 域重载会清掉所有非序列化字段：不把目标存下来，重编译后窗口就只剩一个空壳

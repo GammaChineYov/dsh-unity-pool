@@ -707,6 +707,7 @@ namespace DshCapture
         {
             public string workspace;
             public string sessionId;
+            public string windowId;
             public string text;
             public string mode;
             public string source;
@@ -740,6 +741,9 @@ namespace DshCapture
                 workspace = DshBridgeSettings.Workspace.Replace('\\', '/'),
                 // 窗口内切过会话 ⇒ 必须报"此刻在看的那个"，否则队列投给旧会话、页面拉不到（引用会一直积压）
                 sessionId = DshEmbed.ActiveSessionId(),
+                // 但 sessionId 来自 2s 一轮的标题轮询，刚点「新会话」时还是旧的；再报窗口 id，
+                // host 按这扇窗页面自报的当前会话兜底校正（resolveComposeTarget）。
+                windowId = DshEmbed.ActiveWindowId(),
                 text = string.Join("\n", body),
                 mode = string.IsNullOrEmpty(mode)
                     ? (DshBridgeSettings.ComposeMode == 1 ? "replace" : "append")
@@ -781,6 +785,7 @@ namespace DshCapture
             Append(sb, "mode", p.mode); sb.Append(',');
             Append(sb, "source", p.source);
             if (!string.IsNullOrEmpty(p.sessionId)) { sb.Append(','); Append(sb, "sessionId", p.sessionId); }
+            if (!string.IsNullOrEmpty(p.windowId)) { sb.Append(','); Append(sb, "windowId", p.windowId); }
             sb.Append('}');
             return sb.ToString();
         }

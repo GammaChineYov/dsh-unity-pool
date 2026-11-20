@@ -9,7 +9,7 @@
 | `lib/index.js` | 宿主插件（cordis）：服务池、实例发现、会话绑定、MCP 代理、原生工具、启动/关闭编辑器、模态窗、状态携带、全部 HTTP 路由 |
 | `lib/mcp-client.js` | streamable-HTTP MCP 薄封装：`initialize` / `tools/list` / `tools/call` / `resources/read`，SSE + JSON，每 client 串行 |
 | `lib/compose.mjs` | 桥接状态机 + 注入队列（纯内存，无 IO） |
-| `lib/compose-http.mjs` | `compose` / `bridge` 的 HTTP 适配，桥接前调用 `hooks.onBridgeAcquire` |
+| `lib/compose-http.mjs` | `compose` / `bridge` 的 HTTP 适配，桥接前调用 `hooks.onBridgeAcquire`，投递前调用 `hooks.onComposeSubmit` |
 | `lib/dsh-auth.mjs` | 用 dsh 的持久化签名密钥现签浏览器会话 cookie |
 | `lib/client.js` | 客户端：头部胶囊、dock 绑定芯片、桥接胶囊、注入泵；全部行内样式，不注入全局 CSS |
 
@@ -68,13 +68,14 @@
 桥接 = 「哪个页面有权接这个会话的注入」。
 
 ```
-Unity ─ POST /compose {text, mode} ─▶ 队列（按已桥接会话）
+Unity ─ POST /compose {text, mode, sessionId?, windowId?} ─▶ 队列（按已桥接会话）
 页面  ─ GET  /compose?sessionId&windowId ─▶ 取件（兼心跳）+ ack
 ```
 
 - 一窗一桥接：同一 `windowId` 换绑到别的会话时先释放原会话；可开多个窗口，多个会话各自桥接。
 - 心跳 90s 失效；心跳排序用单调 `seq`，同毫秒内也分先后。
 - `windowId` 是唯一持有者：`drain` 校验不匹配就返回 `bridged:false, items:[]` 且**不刷新心跳**（不抢投递目标）。
+- 投递目标校正：Unity 报的 `sessionId` 来自 2s 一轮的标题轮询，窗口里刚切到新会话时是旧的。宿主按 `pickComposeTarget` 重新定位：本窗页面自报 > 本窗当前桥接 > 报来的会话是否有人在接 > 最近心跳；`windowId` 的工程归属与载荷 `workspace` 不符时不予采信。
 - 写入模式：`append`（引用块追加）、`replace`（整体替换草稿）、`caret`（插到输入框上次光标处）。三种都走 `inputActions`（`insertQuote` / `setDraft` / `insertText`），不碰 DOM。
 - 队列 TTL 60s、上限 50 条；未桥接提交返回 409 `no-bridge`，不静默吞。
 
@@ -82,12 +83,12 @@ Unity ─ POST /compose {text, mode} ─▶ 队列（按已桥接会话）
 
 | 事实 | 来源 |
 |---|---|
-| 会话名 | `sessionTitle.get()`（log-backed），取不到一律 `null` |
+| 会话名 | `sessionTitle.get()`（log-backed）；有会话但还没名字返回 `""`（Unity 用兜底标题），只有不知道在哪个会话时才返回 `null`（保持原样） |
 | 运行中 | 会话事件派生的 `running` |
 | 未读 | `running` 由 true → false 记 `uiDoneAt`，`ui-seen` 记 `uiSeenAt`，`doneAt > seenAt` 即 `unread` |
-| 「我在看哪个会话」 | 页面 `POST /ui-active` 自报，宿主只存不判 |
+| 「我在看哪个会话」 | 页面 `POST /ui-active` 自报，宿主只存不判；上报点在输入条 dock（新会话没有会话头部槽），切会话即报 + 15s 心跳 |
 
-`GET /session-state?ui=&sessionId=` 把三者合成一个响应，Unity 每 2s 拉一次。
+`GET /session-state?ui=&sessionId=` 把三者合成一个响应，Unity 每 2s 拉一次。页面报过就以自报为准（含空白新会话），不再退回 Unity 记的旧 `sessionId`；自报超过 5 分钟未刷新按过期处理。
 
 ## 持久化
 

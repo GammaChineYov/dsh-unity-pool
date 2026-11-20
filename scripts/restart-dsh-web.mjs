@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 const HOME = homedir()
-const NODE = process.env.DSH_NODE || 'C:\\Program Files\\nodejs\\node.exe'
+const NODE = process.env.DSH_NODE || process.execPath   // 与本次脚本同一个 node，避免版本不对时静默退出
 const CWD = process.env.DSH_SRC || join(HOME, 'deepseek-harness')
 const LOG = join(HOME, 'dsh-autostart.log')
 
@@ -27,7 +27,7 @@ const env = {
   NO_PROXY: '127.0.0.1,localhost,::1,api.deepseek.com,.deepseek.com',
   no_proxy: '127.0.0.1,localhost,::1,api.deepseek.com,.deepseek.com',
 }
-const child = spawn(NODE, ['apps/cli/lib/bin.js', 'web', ...extra], {
+const child = spawn(NODE, ['apps/cli/lib/bin.js', '--profile', 'web', ...extra], {
   cwd: CWD,
   env,
   detached: true,

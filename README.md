@@ -214,7 +214,7 @@ pwsh scripts/install-unity-capture.ps1 -ProjectPath "<Unity 工程根目录>"
 | `POST /install-capture` `{sessionId, projectPath?}` | 把 Unity 包写进工程 `Packages/` |
 | `POST /bridge` `{sessionId, action:'acquire'\|'release', windowId?, project?}` | 建立 / 断开桥接；`acquire` 会顺带纠正绑定 |
 | `GET /bridge?sessionId=` | 桥接视图（`bridges` / `embeds` / `activeSession`） |
-| `POST /compose` `{text, mode, source}` | Unity 侧投递令牌（未桥接 409 `no-bridge`） |
+| `POST /compose` `{text, mode, source, sessionId?, windowId?}` | Unity 侧投递令牌（未桥接 409 `no-bridge`）；目标会话按页面自报优先校正 |
 | `GET /compose?sessionId=&windowId=` | 页面轮询取件（兼心跳，只有持有该 `windowId` 的页面能取） |
 | `POST /compose/ack` `{sessionId, ids[]}` | 确认出队 |
 | `GET /compose/view` | 注入队列诊断 |
@@ -222,7 +222,7 @@ pwsh scripts/install-unity-capture.ps1 -ProjectPath "<Unity 工程根目录>"
 | `POST /embed/open` `{sessionId, windowId?}` | 经 umcp 让 Unity 开内嵌窗；Unity 不可用 409 `no-unity` |
 | `POST /embed/close` `{windowId}` | 关内嵌窗 |
 | `GET /session-title?sessionId=` | 会话名（取不到为 `null`，不用 id 冒充） |
-| `POST /ui-active` `{ui, sessionId}` | 页面自报「我在看哪个会话」 |
+| `POST /ui-active` `{ui, sessionId}` | 页面自报「我在看哪个会话」（dock 槽上报，新会话也挂；15s 心跳） |
 | `POST /ui-seen` `{sessionId}` | 清未读 |
 | `GET /session-state?ui=&sessionId=` | 内嵌窗标题栏取数：`title` / `running` / `phase`（`none`/`running`/`unread`） |
 

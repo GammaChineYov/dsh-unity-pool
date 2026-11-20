@@ -1,6 +1,6 @@
 {
   "name": "com.dsh.unity-capture",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "displayName": "DSH Unity Bridge",
   "description": "把 Unity 编辑器中的对象 / 组件 / 属性 / 资产送入 DSH 会话输入框（引用令牌）；截屏落盘；在编辑器内嵌 dsh 会话窗口（WebView2，纯 P/Invoke + 手搓 COM vtable，无需托管 WebView2 DLL）；拖拽落点按分栏决定插入内容（基础 / 详细 / 视图快照），插入到输入框上次光标处。",
   "unity": "2021.3",
