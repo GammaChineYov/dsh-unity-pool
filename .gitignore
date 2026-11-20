@@ -1,2 +1,8 @@
 node_modules/
 *.log
+
+# 本地截图与临时脚本（不随文档提交）
+docs/temp/
+
+# 独立插件源码（不在本包的 bundle 里，也未随本仓库发布）
+dsh-toolbox/
