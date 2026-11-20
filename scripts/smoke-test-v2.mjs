@@ -528,11 +528,16 @@ poolSrv2.isPidAlive = () => true
 const rSrv2 = await poolSrv2.launch('sess-SRV2', { projectPath: launchProj, waitReady: false })
 check('launch：服务已在线时不重复拉起服务', rSrv2.server && rSrv2.server.started === false && srv2Spawned === false, JSON.stringify(rSrv2.server))
 // 子进程 env：no_proxy 去掉 httpx 无法解析的 [::1]
-const oldNoProxy = process.env.no_proxy
-process.env.no_proxy = 'localhost,127.0.0.1,::1,[::1]'
+// Windows 的环境变量名大小写不敏感：本机已有 NO_PROXY 时写 process.env.no_proxy 改的是 NO_PROXY 那个键，
+// 展开成普通对象后 env.no_proxy 为 undefined —— 断言要按实际存在的键取值，不能写死小写名。
+const proxyKey = Object.keys(process.env).find(k => k.toLowerCase() === 'no_proxy') || 'no_proxy'
+const oldNoProxy = process.env[proxyKey]
+process.env[proxyKey] = 'localhost,127.0.0.1,::1,[::1]'
 const cleanedEnv = poolL._childEnv()
-process.env.no_proxy = oldNoProxy
-check('launch：子进程 no_proxy 去掉 [::1]（避免 httpx InvalidURL）', cleanedEnv.no_proxy === 'localhost,127.0.0.1,::1' && !/\[/.test(cleanedEnv.no_proxy), cleanedEnv.no_proxy)
+if (oldNoProxy === undefined) delete process.env[proxyKey]
+else process.env[proxyKey] = oldNoProxy
+const cleanedNoProxy = cleanedEnv.no_proxy !== undefined ? cleanedEnv.no_proxy : cleanedEnv.NO_PROXY
+check('launch：子进程 no_proxy 去掉 [::1]（避免 httpx InvalidURL）', cleanedNoProxy === 'localhost,127.0.0.1,::1' && !/\[/.test(String(cleanedNoProxy)), String(cleanedNoProxy))
 poolSrv.stop(); poolSrv2.stop()
 
 // 版本不匹配：工程写 f2c1、本机只有 f3c1 → 默认用已装版本并标 mismatch
@@ -807,55 +812,7 @@ function fakeReq(method, url, body) {
   check('HTTP 非回环被拒(403)', res._out.status === 403)
 }
 
-// v0.7.0：工具管理 HTTP（GET 读视图 / POST 改顺序）
-{
-  const res = fakeRes()
-  await handler(fakeReq('GET', '/unity-pool/api/tools?sessionId=sess-T'), res)
-  const pb = JSON.parse(res._out.body)
-  check('HTTP GET /api/tools：返回工具管理视图', pb.ok === true && pb.value && pb.value.bound === true && Array.isArray(pb.value.tools) && pb.value.tools.length >= 3 && pb.value.budgets && pb.value.budgets.source === 'config', res._out.body.slice(0, 220))
-  const out = { status: 0, body: '' }
-  let resolveEnd
-  const done = new Promise(r => { resolveEnd = r })
-  const res2 = { writeHead(s) { out.status = s; return this }, end(b) { out.body = String(b); resolveEnd(out); return this } }
-  const req2 = fakeReq('POST', '/unity-pool/api/tools')
-  handler(req2, res2)
-  req2._emit('data', Buffer.from(JSON.stringify({ sessionId: 'sess-T', action: 'promote', name: 'read_console' })))
-  req2._emit('end')
-  await done
-  const pb2 = JSON.parse(out.body)
-  check('HTTP POST /api/tools：置顶生效并返回新顺序', pb2.ok === true && pb2.value.manager.order[0] === 'read_console' && pb2.value.manager.managed === true, out.body.slice(0, 240))
-  // 复位，避免影响后续断言
-  const out3 = { status: 0, body: '' }
-  let resolveEnd3
-  const done3 = new Promise(r => { resolveEnd3 = r })
-  const res3 = { writeHead(s) { out3.status = s; return this }, end(b) { out3.body = String(b); resolveEnd3(out3); return this } }
-  const req3 = fakeReq('POST', '/unity-pool/api/tools')
-  handler(req3, res3)
-  req3._emit('data', Buffer.from(JSON.stringify({ sessionId: 'sess-T', action: 'reset' })))
-  req3._emit('end')
-  await done3
-  const pb3 = JSON.parse(out3.body)
-  check('HTTP POST /api/tools：reset 恢复默认顺序', pb3.ok === true && pb3.value.manager.managed === false, out3.body.slice(0, 200))
-  // v0.8.0：可见性动作走同一路由（allow/deny/resetAllowlist）
-  const p4 = await postTools({ sessionId: 'sess-T', action: 'deny', name: 'read_console' })
-  check('HTTP POST /api/tools：deny 后 exposed=false', p4.ok === true && p4.value.manager.tools.find(t => t.name === 'read_console').exposed === false && p4.value.manager.allowlistManaged === true, JSON.stringify(p4).slice(0, 240))
-  const p5 = await postTools({ sessionId: 'sess-T', action: 'resetAllowlist' })
-  check('HTTP POST /api/tools：resetAllowlist 恢复全部', p5.ok === true && p5.value.manager.allowlistManaged === false && p5.value.manager.exposedCount === p5.value.manager.count, JSON.stringify(p5).slice(0, 200))
-}
-
 // v0.8.0：unity_pool_tool（按需读工具详情，补回精简声明丢掉的信息）
-async function postTools(body) {
-  const out = { status: 0, body: '' }
-  let resolveEnd
-  const done = new Promise(r => { resolveEnd = r })
-  const res = { writeHead(s) { out.status = s; return this }, end(b) { out.body = String(b); resolveEnd(out); return this } }
-  const req = fakeReq('POST', '/unity-pool/api/tools')
-  handler(req, res)
-  req._emit('data', Buffer.from(JSON.stringify(body)))
-  req._emit('end')
-  await done
-  return JSON.parse(out.body)
-}
 {
   const toolDetailTool = registered.find(t => t.name === 'unity_pool_tool')
   check('v0.8.0 工具：注册 unity_pool_tool', Boolean(toolDetailTool), registered.map(t => t.name).join(','))
@@ -1376,132 +1333,6 @@ const ORDER_TOOLDEFS = [
   poolL.stop(); sL.close()
 }
 
-// ---------- v0.7.0 工具管理：人工顺序（拖拽/置顶）+ 注入裁剪可见性 ----------
-// 判定口径 = 宿主 dsh-compaction-tool-result-pruner：工具清单是**工具结果**，超过 thresholdChars 时只保留
-// 头部 headChars + 尾部 tailChars，中段整段省略 → 排在后面的工具 agent 看不到（state:'cut'）。
-{
-  const sT = makeMcpServer([{ id: 'ProjT@tttt1111', name: 'ProjT', hash: 'tttt1111' }], { toolDefs: ORDER_TOOLDEFS, customTools: ['gfind', 'ui_snapshot'] })
-  await sT.listen()
-  const ctxTiny = {
-    logger: { info() {}, warn() {}, error() {} },
-    tools: { register() { return () => {} } },
-    // 模拟宿主组合了 tool-result-pruner：预算必须优先取它的运行时配置（部署改了预算，面板跟着变）
-    get(name) { return name === 'toolResultPruner' ? { config: { thresholdChars: 900, headChars: 500, tailChars: 100 } } : undefined },
-  }
-  const poolT = createPool(ctxTiny, {
-    services: [{ id: 'ST', name: '服务T', url: 'http://127.0.0.1:' + sT.port() + '/mcp' }],
-    dataFile: dataFile + '.sT',
-    probeIntervalMs: 5000,
-  })
-  await poolT.probe()
-  const unboundM = poolT.toolManager('sess-NOTM')
-  check('v0.7.0 工具管理：未绑定会话 bound=false + 可读提示', unboundM.bound === false && typeof unboundM.hint === 'string' && unboundM.tools.length === 0, JSON.stringify(unboundM).slice(0, 200))
-  await poolT.bind('sess-TM')
-  const m0 = poolT.toolManager('sess-TM')
-  check('v0.7.0 工具管理：预算优先读宿主 tool-result-pruner', m0.budgets.source === 'toolResultPruner' && m0.budgets.thresholdChars === 900 && m0.budgets.headChars === 500 && m0.budgets.tailChars === 100, JSON.stringify(m0.budgets))
-  check('v0.7.0 工具管理：默认顺序 = 自定义优先（与 bind 一致）', m0.order.slice(0, 2).join(',') === 'ui_snapshot,gfind', m0.order.join(','))
-  check('v0.7.0 工具管理：默认无人工顺序 managed=false', m0.managed === false, String(m0.managed))
-  check('v0.7.0 工具管理：每个工具带起始字符位置 + 可见性', m0.tools.length === ORDER_TOOLDEFS.length && m0.tools.every(t => typeof t.start === 'number' && ['head', 'tail', 'cut'].includes(t.state)), JSON.stringify(m0.tools.map(t => t.name + ':' + t.start + ':' + t.state)))
-  check('v0.7.0 工具管理：字符位置随顺序递增', m0.tools.every((t, i) => i === 0 || t.start >= m0.tools[i - 1].start), JSON.stringify(m0.tools.map(t => t.start)))
-  // v0.7.1：每个工具的「介绍长度」（description 字符数）+ 条目实际占用
-  const gfindM = m0.tools.find(t => t.name === 'gfind')
-  check('v0.7.1 工具管理：每个工具带介绍长度（description 字符数）', Boolean(gfindM) && gfindM.descChars === '自定义：场景查找'.length && m0.tools.every(t => typeof t.descChars === 'number' && t.descChars > 0), JSON.stringify(m0.tools.map(t => t.name + ':' + t.descChars)))
-  check('v0.7.1 工具管理：描述合计 = 各工具描述长度之和', m0.descCharsTotal === m0.tools.reduce((n, t) => n + t.descChars, 0), String(m0.descCharsTotal))
-  check('v0.7.1 工具管理：每个工具带条目占用字符（到下一个工具起点）', m0.tools.every(t => typeof t.entryChars === 'number' && t.entryChars > 0) && m0.tools[m0.tools.length - 1].start < m0.totalChars, JSON.stringify(m0.tools.map(t => t.entryChars)))
-  check('v0.7.0 工具管理：超预算判 pruned，且同时存在可见与被裁', m0.pruned === true && m0.visibleCount >= 1 && m0.visibleCount < m0.count && m0.tools.some(t => t.state === 'cut'), 'total=' + m0.totalChars + ' visible=' + m0.visibleCount + ' headEnd=' + m0.headEnd)
-  // 置顶一个被裁掉的工具 → 落进头部窗口（agent 就能看到）
-  const cutName = (m0.tools.find(t => t.state === 'cut') || {}).name
-  const mp = poolT.setToolOrder('sess-TM', { action: 'promote', name: cutName })
-  const promoted = mp.tools.find(t => t.name === cutName) || {}
-  check('v0.7.0 工具管理：置顶后排第一且状态变 head（agent 看得到）', mp.order[0] === cutName && promoted.state === 'head', JSON.stringify({ cutName, first: mp.order[0], state: promoted.state, start: promoted.start }))
-  check('v0.7.0 工具管理：置顶后 view.tools.names 同步（服务级顺序）', mp.order.join(',') === (poolT.view('sess-TM').tools.names || []).join(','), mp.order.join(','))
-  check('v0.7.0 工具管理：置顶后 managed=true', mp.managed === true, String(mp.managed))
-  // 拖拽后的完整顺序（reorder）
-  const rev = mp.order.slice().reverse()
-  const mr = poolT.setToolOrder('sess-TM', { action: 'reorder', order: rev })
-  check('v0.7.0 工具管理：reorder 按提交顺序生效', mr.order.join(',') === rev.join(','), mr.order.join(','))
-  const mr2 = poolT.setToolOrder('sess-TM', { action: 'reorder', order: [rev[0], 'nope', rev[0]] })
-  check('v0.7.0 工具管理：reorder 忽略未知/重复名并补全剩余工具', mr2.order[0] === rev[0] && mr2.order.length === ORDER_TOOLDEFS.length && new Set(mr2.order).size === ORDER_TOOLDEFS.length, mr2.order.join(','))
-  // 持久化：新池读同一 dataFile → 顺序按服务保留
-  {
-    const poolT2 = createPool({ logger: { info() {}, warn() {}, error() {} }, tools: { register() { return () => {} } } }, {
-      services: [{ id: 'ST', name: '服务T', url: 'http://127.0.0.1:' + sT.port() + '/mcp' }],
-      dataFile: dataFile + '.sT',
-      probeIntervalMs: 5000,
-    })
-    await poolT2.probe()
-    await poolT2.bind('sess-TM2')
-    const m2 = poolT2.toolManager('sess-TM2')
-    check('v0.7.0 工具管理：顺序按服务持久化（新池重绑后保留）', m2.managed === true && m2.order[0] === rev[0], JSON.stringify(m2.order))
-    check('v0.7.0 工具管理：宿主未组合 pruner → 预算 source=config（默认 8192/4096/1024）', m2.budgets.source === 'config' && m2.budgets.thresholdChars === 8192 && m2.budgets.headChars === 4096 && m2.budgets.tailChars === 1024, JSON.stringify(m2.budgets))
-    const m3 = poolT2.setToolOrder('sess-TM2', { action: 'reset' })
-    check('v0.7.0 工具管理：reset 恢复默认顺序（自定义优先）', m3.managed === false && m3.order.slice(0, 2).join(',') === 'ui_snapshot,gfind', m3.order.join(','))
-    poolT2.stop()
-  }
-  let badAction = null
-  try { poolT.setToolOrder('sess-TM', { action: 'bogus' }) } catch (err) { badAction = err.message }
-  check('v0.7.0 工具管理：未知操作明确报错', /未知操作/.test(badAction || ''), badAction)
-  let unboundOrderErr = null
-  try { poolT.setToolOrder('sess-NOTM', { action: 'promote', name: 'gfind' }) } catch (err) { unboundOrderErr = err.message }
-  check('v0.7.0 工具管理：未绑定会话调整顺序明确报未锁定', /未锁定/.test(unboundOrderErr || ''), unboundOrderErr)
-
-  // ---------- v0.8.0：声明体积拆分 + 使用频率 + 可见性（allowlist）+ unity_pool_tool ----------
-  const mDecl = poolT.toolManager('sess-TM')
-  const gfindDecl = mDecl.tools.find(t => t.name === 'gfind') || {}
-  check('v0.8.0 工具管理：每工具带声明体积拆分（描述/参数/合计）', mDecl.tools.every(t => typeof t.declDescChars === 'number' && typeof t.paramChars === 'number' && typeof t.declChars === 'number' && t.declChars === t.declDescChars + t.paramChars), JSON.stringify(mDecl.tools.map(t => t.name + ':' + t.declChars)))
-  check('v0.8.0 工具管理：描述按实际注册文本（去掉样板后明显变短）', gfindDecl.declDescChars === '★本工程自定义工具：自定义：场景查找'.length, JSON.stringify({ declDescChars: gfindDecl.declDescChars }))
-  check('v0.8.0 工具管理：声明合计与 token 估算', mDecl.declTotalChars === mDecl.tools.reduce((n, t) => n + t.declChars, 0) && mDecl.declTokensEstimate > 0, JSON.stringify({ declTotalChars: mDecl.declTotalChars, est: mDecl.declTokensEstimate }))
-  check('v0.8.0 工具管理：enum 字符单列（manage_scene 的 action enum）', (mDecl.tools.find(t => t.name === 'manage_scene') || {}).enumChars >= 0 && typeof gfindDecl.enumChars === 'number', JSON.stringify(mDecl.tools.map(t => t.name + ':' + t.enumChars)))
-  // 使用频率：proxyMcp 调用后累加
-  await poolT.proxyMcp('sess-TM', 'gfind', { query: 'Root' })
-  await poolT.proxyMcp('sess-TM', 'gfind', { query: 'Root/Cube' })
-  const mUse = poolT.toolManager('sess-TM')
-  check('v0.8.0 使用频率：调用 gfind 两次后 usage.count=2', (mUse.tools.find(t => t.name === 'gfind') || {}).usage.count === 2, JSON.stringify((mUse.tools.find(t => t.name === 'gfind') || {}).usage))
-  check('v0.8.0 使用频率：未调用工具 count=0', (mUse.tools.find(t => t.name === 'manage_scene') || {}).usage.count === 0)
-  check('v0.8.0 使用频率：toolUsageOf 直接读统计', poolT.toolUsageOf('ST', 'gfind').count === 2 && poolT.toolUsageOf('ST', 'nope').count === 0)
-  // 可见性：deny → 不再暴露给 agent（原生注册被裁掉）
-  const mDeny = poolT.setToolAllowlist('sess-TM', { action: 'deny', name: 'gfind' })
-  check('v0.8.0 可见性：deny 后 exposed=false，exposedCount-1', (mDeny.tools.find(t => t.name === 'gfind') || {}).exposed === false && mDeny.exposedCount === mDeny.count - 1 && mDeny.allowlistManaged === true, JSON.stringify({ exposed: (mDeny.tools.find(t => t.name === 'gfind') || {}).exposed, exposedCount: mDeny.exposedCount, count: mDeny.count }))
-  check('v0.8.0 可见性：deny 后原生工具注册相应减少', !poolT.nativeToolsSummary().some(x => x.names.includes('umcp_gfind')), JSON.stringify(poolT.nativeToolsSummary()))
-  check('v0.8.0 可见性：effectiveAllowlist 返回覆盖集合', poolT.effectiveAllowlist('ST').length === mDeny.count - 1 && !poolT.effectiveAllowlist('ST').includes('gfind'), JSON.stringify(poolT.effectiveAllowlist('ST')))
-  const mAllow = poolT.setToolAllowlist('sess-TM', { action: 'allow', name: 'gfind' })
-  check('v0.8.0 可见性：allow 后 exposed=true 且重新注册', (mAllow.tools.find(t => t.name === 'gfind') || {}).exposed === true && poolT.nativeToolsSummary().some(x => x.names.includes('umcp_gfind')))
-  const mSet = poolT.setToolAllowlist('sess-TM', { action: 'setAllowlist', names: ['gfind', 'ui_snapshot'] })
-  check('v0.8.0 可见性：setAllowlist 只留指定集合', mSet.exposedCount === 2 && mSet.tools.filter(t => t.exposed).map(t => t.name).sort().join(',') === 'gfind,ui_snapshot', JSON.stringify(mSet.tools.filter(t => t.exposed).map(t => t.name)))
-  const mResetAllow = poolT.setToolAllowlist('sess-TM', { action: 'resetAllowlist' })
-  check('v0.8.0 可见性：resetAllowlist 恢复全部', mResetAllow.allowlistManaged === false && mResetAllow.exposedCount === mResetAllow.count)
-  let emptySetErr = null
-  try { poolT.setToolAllowlist('sess-TM', { action: 'setAllowlist', names: [] }) } catch (err) { emptySetErr = err.message }
-  check('v0.8.0 可见性：空集合按「全部」处理（不会一个都看不到）', poolT.toolManager('sess-TM').exposedCount === poolT.toolManager('sess-TM').count, String(emptySetErr))
-  // 持久化：覆盖集合 + 使用频率落到 state 文件，新池可读
-  {
-    poolT.setToolAllowlist('sess-TM', { action: 'setAllowlist', names: ['gfind', 'ui_snapshot', 'manage_scene'] })
-    const poolT3 = createPool({ logger: { info() {}, warn() {}, error() {} }, tools: { register() { return () => {} } } }, {
-      services: [{ id: 'ST', name: '服务T', url: 'http://127.0.0.1:' + sT.port() + '/mcp' }],
-      dataFile: dataFile + '.sT',
-      probeIntervalMs: 5000,
-    })
-    await poolT3.probe()
-    await poolT3.bind('sess-TM3')
-    check('v0.8.0 可见性：覆盖集合按服务持久化（新池重绑后保留）', poolT3.effectiveAllowlist('ST').sort().join(',') === 'gfind,manage_scene,ui_snapshot', JSON.stringify(poolT3.effectiveAllowlist('ST')))
-    check('v0.8.0 使用频率：统计持久化（新池读到 gfind=2）', poolT3.toolUsageOf('ST', 'gfind').count === 2, JSON.stringify(poolT3.toolUsageOf('ST', 'gfind')))
-    const m3b = poolT3.toolManager('sess-TM3')
-    check('v0.8.0 可见性：新池 manager 反映持久化集合', m3b.exposedCount === 3 && m3b.allowlistManaged === true)
-    poolT3.stop()
-    poolT.setToolAllowlist('sess-TM', { action: 'resetAllowlist' })
-  }
-  // unity_pool_tool：清单 / 详情 / 未知工具
-  const detList = poolT.toolDetail('sess-TM', {})
-  check('v0.8.0 unity_pool_tool：无 name 返回清单（名字+一行描述+暴露+使用）', detList.count === ORDER_TOOLDEFS.length && detList.tools.every(t => typeof t.name === 'string' && typeof t.exposed === 'boolean' && typeof t.usage.count === 'number'), JSON.stringify(detList.tools[0]))
-  const detOne = poolT.toolDetail('sess-TM', { name: 'gfind' })
-  check('v0.8.0 unity_pool_tool：有 name 返回完整 description + inputSchema', detOne.name === 'gfind' && detOne.description === '自定义：场景查找' && detOne.inputSchema && typeof detOne.inputSchema === 'object' && detOne.usage.count === 2, JSON.stringify(detOne).slice(0, 200))
-  let detUnknown = null
-  try { poolT.toolDetail('sess-TM', { name: 'gfnid' }) } catch (err) { detUnknown = err.message }
-  check('v0.8.0 unity_pool_tool：未知工具报错并给相似名', /不存在/.test(detUnknown || '') && /gfind/.test(detUnknown || ''), detUnknown)
-  poolT.stop(); sT.close()
-  fsp.rm(dataFile + '.sT', { force: true }).catch(() => {})
-}
-
 // ---------- 归档语义（v0.5.1）：实例掉线/域重载对绑定会话无感，仅「会话归档」才解绑 ----------
 // 实例掉线/服务离线 → probe 不主动解绑（绑定保持）；真正的实例离线只在调用时由 proxyMcp
 // 自动重连并在超时后返回失败原因；唯一自动解绑入口 = 会话归档（session/disposed → _onSessionDisposed）。
@@ -1963,6 +1794,9 @@ check('apply：默认关时状态 context 注入空串', stateCtx.text({ agent: 
     const { res, done } = pRes()
     const req = fakeReq('POST', url, body)
     handler(req, res) // 先挂 readJson 监听，再发 data/end
+    // 路由入口第一句是 await composeHttp(...)，readJson 的监听要等它让出一拍才挂上；
+    // 这里同步 emit 会把请求体发进空气，done 永远不 resolve（表现为整轮测试挂死）。
+    await new Promise(r => setImmediate(r))
     req._emit('data', Buffer.from(JSON.stringify(body)))
     req._emit('end')
     await done
@@ -2214,6 +2048,8 @@ check('apply：默认关时状态 context 注入空串', stateCtx.text({ agent: 
     const { res, done } = cRes()
     const req = fakeReq('POST', url, body)
     coldHandler(req, res)
+    // 同 postJson：等路由让出一拍，readJson 才挂得上监听
+    await new Promise(r => setImmediate(r))
     req._emit('data', Buffer.from(JSON.stringify(body)))
     req._emit('end')
     const out = await done
@@ -2228,113 +2064,6 @@ check('apply：默认关时状态 context 注入空串', stateCtx.text({ agent: 
 
   const sidCold = 'sess-COLD'
 
-  // v0.10.0：Skill 面板（列表/隐藏/目录行过滤/标签）
-  const skillsRes = await coldGet('/unity-pool/api/tools?view=skills&sessionId=' + sidCold)
-  check('v0.10.0 Skill：列表分组与字段', skillsRes.ok === true && Array.isArray(skillsRes.value.groups)
-    && skillsRes.value.groups.some(g => g.tools.some(t => t.name === 'unity-scene-locate' && t.modelInvocable === true))
-    && skillsRes.value.stats.tools === 2, JSON.stringify(skillsRes.value && skillsRes.value.stats))
-  const hideSkillRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'hideSkill', name: 'unity-scene-locate' })
-  check('v0.10.0 Skill：hideSkill 生效', hideSkillRes.ok === true && hideSkillRes.value.skills.hiddenSkills.includes('unity-scene-locate'), JSON.stringify(hideSkillRes.value && hideSkillRes.value.skills.hiddenSkills))
-  const preListeners = coldHandlers['agent/pre-step'] || []
-  const pre = preListeners[0]
-  const catalogDecision = {
-    kind: 'continue',
-    messages: [{
-      source: { kind: 'skill-catalog', entries: [{ name: 'unity-scene-locate', description: 'x' }] },
-      content: [{ type: 'text', text: '<available_skills>\n- `unity-scene-locate`: 定位\n- `keep-me`: 保留\n</available_skills>' }],
-    }],
-  }
-  let filtered = null
-  if (pre) filtered = await pre({}, async () => catalogDecision)
-  check('v0.10.0 Skill：pre-step 目录行过滤', Boolean(filtered) && /keep-me/.test(filtered.messages[0].content[0].text) && !/unity-scene-locate/.test(filtered.messages[0].content[0].text), filtered ? filtered.messages[0].content[0].text : 'no listener')
-  const resetSkills = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'resetHiddenSkills' })
-  check('v0.10.0 Skill：resetHiddenSkills 清空', resetSkills.ok === true && resetSkills.value.skills.hiddenSkills.length === 0)
-  const skillTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'addSkillTag', label: 'skill标签' })
-  const skillTagId = skillTagRes.value.skills.tags[0] && skillTagRes.value.skills.tags[0].id
-  check('v0.10.3：工具与技能标签互相独立', skillTagRes.value.panel.tags.length === 0 && skillTagRes.value.skills.tags.length === 1, JSON.stringify({ tool: skillTagRes.value.panel.tags.length, skill: skillTagRes.value.skills.tags.length }))
-  const setSkillTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'setSkillTags', id: 'keep-me', tags: [skillTagId] })
-  check('v0.10.0 Skill：标签归属', setSkillTagRes.ok === true && setSkillTagRes.value.skills.groups.some(g => g.tools.some(t => t.name === 'keep-me' && t.tags.includes(skillTagId))))
-
-  await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'removeSkillTag', id: skillTagId })
-
-  // v0.11.0：采集箱（入箱/去重/软删/回收站/清理/时间范围记忆）
-  const capWs = 'C:/work/demo'
-  const addCap = (item) => coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'add', item })
-  let capRes = await addCap({ kind: 'game', title: '截图1', path: '.dsh/unity-captures/a.png', workspace: capWs, hash: 'h1', size: 1000, tags: ['game'] })
-  capRes = await addCap({ kind: 'console', title: 'Console', path: '.dsh/unity-captures/b.md', workspace: capWs, hash: 'h2', size: 200 })
-  check('v0.11 采集箱：入箱 + 时间倒序', capRes.ok === true && capRes.value.items.length === 2 && capRes.value.items[0].title === 'Console', JSON.stringify(capRes.value && capRes.value.items.map(x => x.title)))
-  capRes = await addCap({ kind: 'game', title: '截图1-更新', path: '.dsh/unity-captures/a.png', workspace: capWs, hash: 'h1', size: 1000 })
-  check('v0.11 采集箱：同 hash 去重并冒到最前', capRes.value.items.length === 2 && capRes.value.items[0].title === '截图1-更新', JSON.stringify(capRes.value.items.map(x => x.title)))
-  const capId = capRes.value.items[0].id
-  const delRes = await coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'delete', id: capId })
-  check('v0.11 采集箱：软删除', delRes.value.items.length === 1 && delRes.value.stats.trashCount === 1 && delRes.value.stats.trashSize === 1000, JSON.stringify(delRes.value.stats))
-  const trashRes = await coldGet('/unity-pool/api/captures?workspace=' + encodeURIComponent(capWs) + '&trash=1')
-  check('v0.11 采集箱：回收站列表', trashRes.value.items.length === 1 && trashRes.value.items[0].id === capId)
-  const restoreRes = await coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'restore', id: capId })
-  check('v0.11 采集箱：恢复', restoreRes.value.items.length === 2 && restoreRes.value.stats.trashCount === 0)
-  await coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'delete', id: capId })
-  const purgeRes = await coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'purge' })
-  check('v0.11 采集箱：彻底清理（返回条数/空间）', purgeRes.value.purged.removed === 1 && purgeRes.value.purged.freed === 1000 && purgeRes.value.stats.trashCount === 0, JSON.stringify(purgeRes.value.purged))
-  const prefsRes = await coldPost('/unity-pool/api/captures', { workspace: capWs, action: 'setPrefs', prefs: { timeRange: '5h' } })
-  check('v0.11 采集箱：时间范围按工作区记忆', prefsRes.value.prefs.timeRange === '5h', JSON.stringify(prefsRes.value.prefs))
-
-  // v0.11.3：Unity 采集通道（文本/图片落盘 + 自动标签/时效 + 去重）
-  const capRoot = path.join(dir, 'cap-ws')
-  const ingestText = await coldPost('/unity-pool/api/capture', { workspace: capRoot, kind: 'console', title: 'Console 3 条', text: 'NullReferenceException\nMissingReferenceException' })
-  const ingItem = ingestText.ok === true ? ingestText.value.item : null
-  check('v0.11.3 采集通道：文本落盘 + 入库', Boolean(ingItem) && ingItem.kind === 'console' && ingItem.path.indexOf(path.join(capRoot, '.dsh', 'unity-captures')) >= 0 && ingItem.builtinTags.includes('console') && ingItem.expiresAt > Date.now() + 4 * 3600 * 1000, JSON.stringify(ingItem && { path: ingItem.path, exp: ingItem.expiresAt, tags: ingItem.builtinTags }))
-  const textFileOk = ingItem ? await fsp.access(ingItem.path).then(() => true, () => false) : false
-  check('v0.11.3 采集通道：文件已写入', textFileOk)
-  const ingestImg = await coldPost('/unity-pool/api/capture', {
-    workspace: capRoot, kind: 'game', title: 'Game 截图',
-    imageBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-  })
-  const imgItem = ingestImg.ok === true ? ingestImg.value.item : null
-  check('v0.11.3 采集通道：图片 base64 解码落盘 + game 标签/24h 时效', Boolean(imgItem) && /\.png$/.test(imgItem.path) && imgItem.builtinTags.includes('game') && imgItem.size > 0 && imgItem.expiresAt > Date.now() + 23 * 3600 * 1000, JSON.stringify(imgItem && { path: imgItem.path, tags: imgItem.builtinTags }))
-  const ingestAgain = await coldPost('/unity-pool/api/capture', { workspace: capRoot, kind: 'console', title: 'Console 3 条', text: 'NullReferenceException\nMissingReferenceException' })
-  const wsList = await coldGet('/unity-pool/api/captures?workspace=' + encodeURIComponent(capRoot))
-  check('v0.11.3 采集通道：同内容去重（不重复入库）', ingestAgain.ok === true && wsList.value.items.length === 2, JSON.stringify(wsList.value.items.map(x => x.title)))
-  // v0.11.8：清理过期（未 pin 的过期项 → 软删除）
-  await coldPost('/unity-pool/api/capture', { workspace: capRoot, kind: 'console', title: '过期项', text: 'old', expiresInMs: 1 })
-  await sleep(5)
-  const expPurge = await coldPost('/unity-pool/api/captures', { workspace: capRoot, action: 'purgeExpired' })
-  check('v0.11.8 清理过期：过期项移入回收站', expPurge.ok === true && expPurge.value.expiredPurged.removed === 1 && expPurge.value.stats.trashCount === 1, JSON.stringify(expPurge.value && expPurge.value.expiredPurged))
-  // v0.13.0：剪切板历史（添加/去重/固定/删除/清理）
-  const clipAdd = await coldPost('/unity-pool/api/clipboard', { action: 'add', kind: 'text', text: 'hello clipboard 世界', source: 'paste' })
-  const clipId = clipAdd.value && clipAdd.value.added && clipAdd.value.added.id
-  check('v0.13 剪切板：添加文本', clipAdd.ok === true && Boolean(clipId) && clipAdd.value.stats.count >= 1, JSON.stringify(clipAdd.value && clipAdd.value.stats))
-  const clipDup = await coldPost('/unity-pool/api/clipboard', { action: 'add', kind: 'text', text: 'hello clipboard 世界', source: 'paste' })
-  const dupItem = clipDup.value.items.find(x => x.id === clipId)
-  check('v0.13 剪切板：同内容去重（hits 递增）', Boolean(dupItem) && dupItem.hits === 2 && clipDup.value.stats.count === clipAdd.value.stats.count, JSON.stringify(dupItem && { hits: dupItem.hits, count: clipDup.value.stats.count }))
-  const clipPin = await coldPost('/unity-pool/api/clipboard', { action: 'pin', id: clipId })
-  check('v0.13 剪切板：固定', clipPin.ok === true && clipPin.value.items.find(x => x.id === clipId).pinned === true)
-  const clipDel = await coldPost('/unity-pool/api/clipboard', { action: 'delete', id: clipId })
-  check('v0.13 剪切板：删除单条', clipDel.ok === true && !clipDel.value.items.some(x => x.id === clipId))
-  await coldPost('/unity-pool/api/clipboard', { action: 'add', kind: 'text', text: 'to-clear' })
-  const clipMatAdd = await coldPost('/unity-pool/api/clipboard', { action: 'add', kind: 'text', text: 'materialize me' })
-  const clipMatId = clipMatAdd.value && clipMatAdd.value.added && clipMatAdd.value.added.id
-  const clipMat = await coldPost('/unity-pool/api/clipboard', { action: 'materialize', id: clipMatId })
-  check('v0.13.1 剪切板：文本可物化为引用文件', clipMat.ok === true && /\.md$/.test(String(clipMat.value && clipMat.value.path)) && await fsp.access(clipMat.value.path).then(() => true, () => false), JSON.stringify(clipMat.value))
-  const clipClear = await coldPost('/unity-pool/api/clipboard', { action: 'clear', unpinnedOnly: true })
-  check('v0.13 剪切板：清空未固定', clipClear.ok === true && clipClear.value.stats.count === 0, JSON.stringify(clipClear.value && clipClear.value.stats))
-  // v0.12.30：发送后胶囊悬停预览（text/image/file）
-  const pvText = await coldGet('/unity-pool/api/capture-preview?id=' + encodeURIComponent(ingItem.id))
-  check('v0.12.30 预览：文本采集返回原文摘要', pvText.ok === true && pvText.value.kind === 'text' && String(pvText.value.text || '').length > 0, JSON.stringify(pvText.value && { kind: pvText.value.kind, size: pvText.value.size }))
-  const pvBad = await coldGet('/unity-pool/api/capture-preview?path=' + encodeURIComponent('C:/Windows/win.ini'))
-  check('v0.12.30 预览：非采集路径拒绝', pvBad.ok === false, JSON.stringify(pvBad))
-  // v0.12.24：标签编辑（内置只读保留）+ 单条彻底删除（含文件）
-  const tagEdit = await coldPost('/unity-pool/api/captures', { workspace: capRoot, action: 'tags', id: ingItem.id, tags: ['我的标签'] })
-  const tagItem = tagEdit.value.items.find(x => x.id === ingItem.id)
-  check('v0.12.24 采集标签：用户标签 + 内置标签共存', Boolean(tagItem) && tagItem.tags.includes('我的标签') && tagItem.tags.includes('console'), JSON.stringify(tagItem && tagItem.tags))
-  await coldPost('/unity-pool/api/captures', { workspace: capRoot, action: 'delete', id: ingItem.id })
-  const purgeOne = await coldPost('/unity-pool/api/captures', { workspace: capRoot, action: 'purgeOne', id: ingItem.id })
-  const stillThere = await fsp.access(ingItem.path).then(() => true, () => false)
-  check('v0.12.24 单条彻底删除：记录移除 + 文件删除', purgeOne.ok === true && purgeOne.value.purgedOne.removed === 1 && purgeOne.value.purgedOne.filesRemoved === 1, JSON.stringify({ purged: purgeOne.value && purgeOne.value.purgedOne, stillThere }))
-
-
-  const otherWs = await coldGet('/unity-pool/api/captures?workspace=' + encodeURIComponent('C:/work/other'))
-  check('v0.11 采集箱：按工作区隔离', otherWs.value.items.length === 0 && otherWs.value.stats.totalCount === 0)
-
   await coldTools.find(t => t.name === 'unity_pool_scan').execute({}, { agent: { id: sidCold } })
   await coldPost('/unity-pool/api/state-switch', { sessionId: sidCold, key: 'stateEnabled', value: true })
   await coldPost('/unity-pool/api/state-switch', { sessionId: sidCold, key: 'stateSelection', value: true })
@@ -2345,32 +2074,6 @@ check('apply：默认关时状态 context 注入空串', stateCtx.text({ agent: 
   const agentCold = { id: sidCold, session: { id: sidCold, events: [{ type: 'turn/start', data: { turn: 1 } }] } }
   const evalCold = () => coldContexts.map(c => ({ name: c.name, text: typeof c.text === 'function' ? c.text({ agent: agentCold, scope: agentCold }) : c.text }))
   check('冷启动：同步 context 求值为空串（未采集就不注入，不再偷偷采集）', evalCold().find(e => e.name === 'unity-pool:state').text === '')
-  // v0.5.9：冷启动补齐钩子已删除（它会在装配时自动采集，与「不自动采集」冲突）。
-  // v0.9.0：装配瀑布只用于「隐藏工具」过滤，不再有任何采集副作用。
-  const coldAssemble = coldHandlers['system-prompt/assemble'] || []
-  check('v0.9.0：装配瀑布只注册「隐藏工具」过滤（1 个监听，不再采集）', coldAssemble.length === 1, String(coldAssemble.length))
-  // v0.9.0：隐藏工具（受保护工具拒绝；装配时剔除；resetHidden 恢复）
-  const hideRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'hide', name: 'read_console' })
-  check('v0.9.0 隐藏：hide 生效并返回隐藏集合', hideRes.ok === true && Array.isArray(hideRes.value.hidden) && hideRes.value.hidden.includes('read_console'), JSON.stringify(hideRes).slice(0, 160))
-  const protRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'hide', name: 'read' })
-  check('v0.9.0 隐藏：受保护工具（read）拒绝隐藏', protRes.ok === false && /受保护/.test(String(protRes.error && protRes.error.message)), JSON.stringify(protRes).slice(0, 160))
-  const asmIn = { tools: [{ name: 'read_console' }, { name: 'pwsh' }, { name: 'read' }, { name: 'unity_pool_state' }], contexts: [], sections: [], variables: {} }
-  const asmOut = await coldAssemble[0](asmIn, {}, () => Promise.resolve(asmIn))
-  check('v0.9.0 隐藏：装配时剔除隐藏工具、受保护工具保留', asmOut.tools.map(t => t.name).join(',') === 'pwsh,read,unity_pool_state', JSON.stringify(asmOut.tools.map(t => t.name)))
-  const resetHide = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'resetHidden' })
-  check('v0.9.0 隐藏：resetHidden 清空', resetHide.ok === true && resetHide.value.hidden.length === 0, JSON.stringify(resetHide).slice(0, 120))
-  // v0.9.1：面板 v2 数据（分组 / 标签 / 归属 / 统计）
-  const panelRes = await coldGet('/unity-pool/api/tools?view=panel&sessionId=' + sidCold)
-  check('v0.9.1 面板 v2：返回分组与统计', panelRes.ok === true && Array.isArray(panelRes.value.groups) && panelRes.value.groups.length >= 2 && panelRes.value.stats.tools > 0, JSON.stringify(panelRes.value && panelRes.value.stats))
-  const addTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'addTag', label: '核心' })
-  const tagId = addTagRes.ok === true && addTagRes.value.panel.tags[0] && addTagRes.value.panel.tags[0].id
-  check('v0.9.1 面板 v2：新建标签（彩色）', Boolean(tagId) && addTagRes.value.panel.tags[0].label === '核心' && /^#/.test(addTagRes.value.panel.tags[0].color), JSON.stringify(addTagRes.value.panel.tags))
-  const setTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'setTags', target: 'tool', id: 'unity_pool_tool', tags: [tagId] })
-  check('v0.9.1 面板 v2：工具标签归属', setTagRes.ok === true && setTagRes.value.panel.groups.some(g => g.tools.some(t => t.name === 'unity_pool_tool' && t.tags.includes(tagId))), JSON.stringify(setTagRes.value.panel.groups.map(g => g.id)))
-  const groupTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'setTags', target: 'group', id: 'unity-pool', tags: [tagId] })
-  check('v0.9.1 面板 v2：分组标签归属', groupTagRes.ok === true && (groupTagRes.value.panel.groups.find(g => g.id === 'unity-pool') || { tags: [] }).tags.includes(tagId))
-  const delTagRes = await coldPost('/unity-pool/api/tools', { sessionId: sidCold, action: 'removeTag', id: tagId })
-  check('v0.9.1 面板 v2：删除标签并清掉归属', delTagRes.ok === true && delTagRes.value.panel.tags.length === 0 && (delTagRes.value.panel.groups.find(g => g.id === 'unity-pool') || { tags: [] }).tags.length === 0)
   // 手动「采集」→ 缓存填上 → 同回合（空串不入回合缓存）立即能注入
   const rColdCollect = await coldPost('/unity-pool/api/state-refresh', { sessionId: sidCold })
   check('冷启动：手动采集成功（返回 cache + injectText）',

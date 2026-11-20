@@ -430,6 +430,8 @@ const sandbox = {
     },
     createRange: () => ({ selectNodeContents: () => {}, collapse: () => {} }),
     execCommand: (cmd, ui, value) => { fakeDom.execText.push(value); return true },
+    // v0.17.3：seekCaret 用 document.hasFocus() 判「用户此刻就在输入框」，假 DOM 必须给
+    hasFocus: () => true,
     addEventListener: () => {},
     removeEventListener: () => {},
   },
@@ -732,31 +734,62 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
     composeQueue.length = 0
   }
 
-  // 6) dock 行挂了「桥接」胶囊，且胶囊自身能渲染出文案与状态
-  const dockNow = await settle(dock.Comp, props, 2)
-  const chipNode = collect(dockNow, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
-  check('v0.15：dock 行挂了桥接胶囊', Boolean(chipNode), JSON.stringify(collect(dockNow, n => typeof n.type === 'function', []).map(n => n.type.name)))
-  if (chipNode) {
-    // 用未出现过的 sessionId：桥接状态是模块级 store，前面的 pump 已把 sess-M 标成 bridged
-    const chipTree = await settle(chipNode.type, { sessionId: 'sess-fresh' }, 2)
-    const chipText = String(textOf(chipTree))
-    check('v0.15：未桥接会话的胶囊显示「桥接」', chipText === '桥接', chipText)
+  // 6) v0.17.3：未桥接才有独立「桥接」胶囊；桥接后收进实例胶囊的 ⇄ 标志（不再两粒并排）
+  {
+    const sid = 'sess-capsule'
+    let tree = await settle(dock.Comp, { sessionId: sid }, 2)
+    let chipNode = collect(tree, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
+    check('v0.17.3：未桥接 → dock 仍挂「桥接」胶囊', Boolean(chipNode),
+      JSON.stringify(collect(tree, n => typeof n.type === 'function', []).map(n => n.type.name)))
+    check('v0.17.3：未桥接 → 实例胶囊不显示 ⇄ 标志',
+      !collect(tree, n => n.type === 'span' && textOf(n) === '⇄', [])[0], String(textOf(tree)))
+    if (chipNode) {
+      const chipTree = await settle(chipNode.type, { sessionId: 'sess-fresh', bound: true }, 2)
+      check('v0.15：未桥接会话的胶囊显示「桥接」', String(textOf(chipTree)) === '桥接', String(textOf(chipTree)))
+    }
+
+    // 用真实泵把该会话标成 bridged（compose 轮询回 bridged=true → bridgeSet），再看 dock 的呈现
+    const reg = registrations.find(r => r.opts && String(r.opts.id || '').indexOf('compose') >= 0)
+    if (reg) {
+      composeBridged = true
+      composeQueue.length = 0
+      await settle(reg.Comp, { sessionId: sid, inputActions: { insertQuote: () => true } }, 2)
+      tree = await settle(dock.Comp, { sessionId: sid }, 2)
+      chipNode = collect(tree, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
+      check('v0.17.3：已桥接 → 不再渲染独立桥接胶囊', !chipNode, String(textOf(tree)))
+      const mark = collect(tree, n => n.type === 'span' && textOf(n) === '⇄', [])[0]
+      check('v0.17.3：已桥接 → 实例胶囊出现 ⇄ 标志', Boolean(mark), String(textOf(tree)))
+      const capsule = buttons(tree)[0]
+      const border = capsule && capsule.props.style && capsule.props.style.borderColor
+      check('v0.17.3：已桥接 → 实例胶囊边框换桥接色（区别于存活绿）', border === '#0ea5e9', JSON.stringify(border))
+      if (mark) {
+        lastBridgeBody = null
+        mark.props.onClick({ stopPropagation() { } })
+        await new Promise(r => setTimeout(r, 20))
+        check('v0.17.3：点 ⇄ = release（窗口不关，只断投递）',
+          Boolean(lastBridgeBody) && lastBridgeBody.action === 'release', JSON.stringify(lastBridgeBody))
+        tree = await settle(dock.Comp, { sessionId: sid }, 2)
+        check('v0.17.3：断开后 ⇄ 标志跟手消失',
+          !collect(tree, n => n.type === 'span' && textOf(n) === '⇄', [])[0], String(textOf(tree)))
+      }
+    }
   }
 }
 
 // ---------- v0.16：点「桥接」= 让 Unity 开内嵌窗（失败才回退本标签） ----------
 {
-  const dockNow = await settle(dock.Comp, props, 2)
+  // sess-M 到这一步已被泵标成 bridged（独立胶囊按 v0.17.3 收起）→ 用全新会话取胶囊
+  const dockNow = await settle(dock.Comp, { sessionId: 'sess-open-fresh' }, 2)
   const chipNode = collect(dockNow, n => n && typeof n.type === 'function' && n.type.name === 'BridgeChip', [])[0]
   if (chipNode) {
     // 1) 主路径：embed 可用 → 只调 /embed/open，不把本标签当投递目标
     const sid = 'sess-open-1'
     lastEmbedOpen = null; embedOpenCalls = 0; embedShouldFail = false; lastBridgeBody = null
-    let tree = await settle(chipNode.type, { sessionId: sid }, 2)
+    let tree = await settle(chipNode.type, { sessionId: sid, bound: true }, 2)
     const btn = collect(tree, n => n.type === 'button' && typeof n.props.onClick === 'function', [])[0]
     btn.props.onClick({ stopPropagation() { } })
     await new Promise(r => setTimeout(r, 20))
-    tree = await settle(chipNode.type, { sessionId: sid }, 1)
+    tree = await settle(chipNode.type, { sessionId: sid, bound: true }, 1)
     check('v0.16：点桥接先请 Unity 开窗', embedOpenCalls === 1 && lastEmbedOpen && lastEmbedOpen.sessionId === sid,
       JSON.stringify({ calls: embedOpenCalls, body: lastEmbedOpen }))
     check('v0.16：开窗成功不把本标签当桥', lastBridgeBody === null, JSON.stringify(lastBridgeBody))
@@ -766,11 +799,11 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
     // 2) 回退：Unity 不可用 → acquire(windowId=tab) 并说明原因
     const sid2 = 'sess-open-2'
     lastBridgeBody = null; embedShouldFail = true; embedOpenCalls = 0
-    tree = await settle(chipNode.type, { sessionId: sid2 }, 2)
+    tree = await settle(chipNode.type, { sessionId: sid2, bound: true }, 2)
     const btn2 = collect(tree, n => n.type === 'button' && typeof n.props.onClick === 'function', [])[0]
     btn2.props.onClick({ stopPropagation() { } })
     await new Promise(r => setTimeout(r, 30))
-    tree = await settle(chipNode.type, { sessionId: sid2 }, 1)
+    tree = await settle(chipNode.type, { sessionId: sid2, bound: true }, 1)
     check('v0.16：Unity 不可用回退 acquire 本标签',
       Boolean(lastBridgeBody) && lastBridgeBody.action === 'acquire' && lastBridgeBody.windowId === 'tab',
       JSON.stringify(lastBridgeBody))
