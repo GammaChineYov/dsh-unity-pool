@@ -69,13 +69,15 @@
 
 ```
 Unity ─ POST /compose {text, mode, sessionId?, windowId?} ─▶ 队列（按已桥接会话）
-页面  ─ GET  /compose?sessionId&windowId ─▶ 取件（兼心跳）+ ack
+页面  ─ GET  /compose/wait?sessionId&windowId&timeout ─▶ 挂起等事件，有件/桥接变化即返回（兼心跳）+ ack
+        （首拉用 /compose 立即拿初始状态；旧 host 没有 /wait 时退回 1.5s 短轮询）
 ```
 
 - 一窗一桥接：同一 `windowId` 换绑到别的会话时先释放原会话；可开多个窗口，多个会话各自桥接。
 - 心跳 90s 失效；心跳排序用单调 `seq`，同毫秒内也分先后。
 - `windowId` 是唯一持有者：`drain` 校验不匹配就返回 `bridged:false, items:[]` 且**不刷新心跳**（不抢投递目标）。
-- 投递目标校正：Unity 报的 `sessionId` 来自 2s 一轮的标题轮询，窗口里刚切到新会话时是旧的。宿主按 `pickComposeTarget` 重新定位：本窗页面自报 > 本窗当前桥接 > 报来的会话是否有人在接 > 最近心跳；`windowId` 的工程归属与载荷 `workspace` 不符时不予采信。
+- 投递目标：句柄是 `windowId`，不是会话 id。宿主按 `pickComposeTarget` 定位：本窗页面自报（`/ui-active`，切会话即报，5 分钟内有效）> 本窗当前桥接（`/bridge`，取件时刷新心跳）。Unity 报来的 `sessionId` 是开窗快照 + 2s 标题轮询的滞后副本，只在没有 `windowId`（旧客户端）或这扇窗当前没人接时才兜底；`windowId` 的工程归属与载荷 `workspace` 不符时不采信。
+- 取件是事件驱动的：`submit` / `acquire` / `release` 直接唤醒挂起的 `/compose/wait`（`notify`），页面不再靠定时器猜；超时返回与心跳共用一次 `drain`。同一 `windowId` 重复挂起时旧连接先返回，不会越攒越多。
 - 写入模式：`append`（引用块追加）、`replace`（整体替换草稿）、`caret`（插到输入框上次光标处）。三种都走 `inputActions`（`insertQuote` / `setDraft` / `insertText`），不碰 DOM。
 - 队列 TTL 60s、上限 50 条；未桥接提交返回 409 `no-bridge`，不静默吞。
 

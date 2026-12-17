@@ -12,6 +12,12 @@
 //   Inspector 组件标题栏：⇢ DSH 按钮（Editor.finishedDefaultHeaderGUI）
 //   Inspector 任意属性右键：EditorApplication.contextualPropertyMenu
 //   Tools/DSH Bridge/*：状态、设置、截屏
+//
+// 入口显隐（v0.9.8）：
+//   上面这些**送进输入框**的入口，只在「至少有一扇内嵌会话窗开着」时存在（判据 DshEmbed.AnyOpen）。
+//   没开窗时：右键菜单里看不到「发送到 DSH 输入框」、Inspector 标题栏不画 ⇢ DSH、属性右键不挂项。
+//   ⛔ 别退回 [MenuItem] + validate：validate 只能置灰，父级菜单项仍占着右键菜单。
+//   注册/摘除见 DshEntryMenus（UnityEditor.Menu.AddMenuItem/RemoveMenuItem，internal → 反射）。
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -739,10 +745,10 @@ namespace DshCapture
             var payload = new Payload
             {
                 workspace = DshBridgeSettings.Workspace.Replace('\\', '/'),
-                // 窗口内切过会话 ⇒ 必须报"此刻在看的那个"，否则队列投给旧会话、页面拉不到（引用会一直积压）
+                // 目标会话由 host 按 windowId 定（页面 /ui-active + /bridge 各有一份实时记录），不靠这里。
+                // 这两个字段只是兼容与本地记录：老 host 不带 windowId 时才拿 sessionId 兜底；
+                // 而 sessionId 是开窗快照 + 2s 标题轮询跟进的滞后副本，不能当路由依据。
                 sessionId = DshEmbed.ActiveSessionId(),
-                // 但 sessionId 来自 2s 一轮的标题轮询，刚点「新会话」时还是旧的；再报窗口 id，
-                // host 按这扇窗页面自报的当前会话兜底校正（resolveComposeTarget）。
                 windowId = DshEmbed.ActiveWindowId(),
                 text = string.Join("\n", body),
                 mode = string.IsNullOrEmpty(mode)
@@ -828,6 +834,7 @@ namespace DshCapture
         static void OnPropertyMenu(GenericMenu menu, SerializedProperty property)
         {
             if (property == null || property.serializedObject == null) return;
+            if (!DshEmbed.AnyOpen) return;   // 没开内嵌会话窗：这两项不挂上去（挂了也投不进任何人）
             var target = property.serializedObject.targetObject;
             if (!(target is Component)) return; // 只处理组件字段，避免材质/工程设置里刷屏
 
@@ -861,6 +868,7 @@ namespace DshCapture
             var go = editor.target as GameObject;
             var comp = editor.target as Component;
             if (go == null && comp == null) return;
+            if (!DshEmbed.AnyOpen) return;   // 没开内嵌会话窗：标题栏不留按钮
 
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -875,10 +883,136 @@ namespace DshCapture
         }
     }
 
+    /// <summary>
+    /// 「送进 DSH 输入框」入口的注册闸：**没开内嵌会话窗时，这些菜单项根本不注册**（不是置灰）。
+    ///
+    /// 为什么不用 [MenuItem] + validate：validate 只能把项置灰，父级「发送到 DSH 输入框」
+    /// 连同灰项仍留在右键菜单里；要的是"没开窗就看不到"。
+    /// 做法：这些项不写 [MenuItem]，改调 UnityEditor.Menu.AddMenuItem / RemoveMenuItem
+    /// （internal → 反射）。那张 registry 就是 Unity 造菜单用的表：
+    /// `Menu.GetMenuItems("GameObject")` 能同时读到 [MenuItem] 注册项与本类动态加的项，
+    /// RemoveMenuItem 立即生效，RebuildAllMenus 只把 [MenuItem] 项补回来。
+    /// 域重载会重建 registry 并清空本类静态态 ⇒ [InitializeOnLoad] 之后按当时窗口状态重放一遍。
+    /// </summary>
+    [InitializeOnLoad]
+    public static class DshEntryMenus
+    {
+        sealed class Entry
+        {
+            public readonly string Path;
+            public readonly int Priority;
+            public readonly Action Execute;
+            public Entry(string path, int priority, Action execute)
+            {
+                Path = path; Priority = priority; Execute = execute;
+            }
+        }
+
+        /// <summary>要跟着「有没有窗」一起显隐的入口；顺序/优先级沿用原来 [MenuItem] 上的值。</summary>
+        static readonly Entry[] Entries =
+        {
+            new Entry("GameObject/发送到 DSH 输入框/对象引用", 10, DshBridgeMenus.SendGameObjectRef),
+            new Entry("GameObject/发送到 DSH 输入框/全部组件", 11, DshBridgeMenus.SendComponentRefs),
+            new Entry("GameObject/发送到 DSH 输入框/UI 结构树", 12, DshBridgeMenus.SendUiTree),
+            new Entry("Assets/发送到 DSH 输入框/资产引用", 10, DshBridgeMenus.SendAssetRef),
+            new Entry("Assets/发送到 DSH 输入框/资产内容（Prefab 层级）", 11, DshBridgeMenus.SendAssetContent),
+            new Entry("Tools/DSH Bridge/截屏 Game 视图", 20, DshBridgeMenus.CaptureGameView),
+            new Entry("Tools/DSH Bridge/截屏 Scene 视图", 21, DshBridgeMenus.CaptureSceneView),
+        };
+
+        /// <summary>兜底校验：万一某次 Remove 没成功，没开窗时至少是灰的、点不动。</summary>
+        static readonly Func<bool> Enabled = () => DshEmbed.AnyOpen;
+
+        static bool _shown;
+        static bool _apiTried, _apiReady;
+        static MethodInfo _add, _remove, _exists;
+
+        static DshEntryMenus()
+        {
+            // 域重载：DshEmbed 的窗口恢复也排在 delayCall 里。押后两帧再对齐一次，
+            // 保证读到的是窗口恢复之后的状态（早一帧会把入口全摘掉，之后再没人加回来）。
+            EditorApplication.delayCall += () => EditorApplication.delayCall += Refresh;
+        }
+
+        /// <summary>按「有没有内嵌会话窗」把这几项加/摘一遍。幂等，重复调用无副作用。</summary>
+        public static void Refresh()
+        {
+            try
+            {
+                if (!EnsureApi()) return;
+                bool show = DshEmbed.AnyOpen;
+                if (show == _shown && (!show || StillRegistered())) return;
+                foreach (var e in Entries)
+                {
+                    if (show) Add(e);
+                    else Remove(e);
+                }
+                _shown = show;
+            }
+            catch (Exception err)
+            {
+                Debug.LogWarning("[DSH Bridge] 菜单显隐同步失败: " + err.Message);
+            }
+        }
+
+        /// <summary>别的插件调过 RebuildAllMenus 时动态项会被清掉，这里探一下首项是否还在。</summary>
+        static bool StillRegistered()
+        {
+            if (_exists == null) return true;
+            try { return (bool)_exists.Invoke(null, new object[] { Entries[0].Path }); }
+            catch (Exception) { return true; }
+        }
+
+        static bool EnsureApi()
+        {
+            if (_apiTried) return _apiReady;
+            _apiTried = true;
+            try
+            {
+                var t = typeof(Editor).Assembly.GetType("UnityEditor.Menu");
+                if (t == null) { WarnMissing("找不到 UnityEditor.Menu"); return false; }
+                const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                _add = t.GetMethod("AddMenuItem", flags);
+                _remove = t.GetMethod("RemoveMenuItem", flags);
+                _exists = t.GetMethod("MenuItemExists", flags);
+                if (_add == null || _remove == null)
+                {
+                    WarnMissing("UnityEditor.Menu 缺 AddMenuItem/RemoveMenuItem");
+                    return false;
+                }
+                _apiReady = true;
+            }
+            catch (Exception err) { WarnMissing("反射 UnityEditor.Menu 失败: " + err.Message); }
+            return _apiReady;
+        }
+
+        static void Add(Entry e)
+        {
+            try { _add.Invoke(null, new object[] { e.Path, null, false, e.Priority, e.Execute, Enabled }); }
+            catch (Exception err) { Debug.LogWarning("[DSH Bridge] 注册菜单项失败 " + e.Path + ": " + err.Message); }
+        }
+
+        static void Remove(Entry e)
+        {
+            try { _remove.Invoke(null, new object[] { e.Path }); }
+            catch (Exception err) { Debug.LogWarning("[DSH Bridge] 摘除菜单项失败 " + e.Path + ": " + err.Message); }
+        }
+
+        static bool _warned;
+        static void WarnMissing(string why)
+        {
+            if (_warned) return;
+            _warned = true;
+            Debug.LogWarning("[DSH Bridge] " + why + "：这个 Unity 版本不支持菜单动态注册，"
+                + "「发送到 DSH 输入框」入口不会出现（其它功能不受影响）");
+        }
+    }
+
     public static class DshBridgeMenus
     {
+        // ⚠ 本类**不挂 [MenuItem]**：菜单项由 DshEntryMenus 按「有没有开内嵌会话窗」动态注册。
+        //   直接加 [MenuItem] 会让它在没开窗时也常驻右键菜单（validate 只能置灰，摘不掉父级）。
         // ---------- Hierarchy / GameObject ----------
-        [MenuItem("GameObject/发送到 DSH 输入框/对象引用", false, 10)]
         public static void SendGameObjectRef()
         {
             var objs = Selection.gameObjects;
@@ -886,7 +1020,6 @@ namespace DshCapture
             DshComposeSender.Send(objs.Select(DshRef.ForGameObject), "hierarchy");
         }
 
-        [MenuItem("GameObject/发送到 DSH 输入框/全部组件", false, 11)]
         public static void SendComponentRefs()
         {
             var objs = Selection.gameObjects;
@@ -901,7 +1034,6 @@ namespace DshCapture
             DshComposeSender.Send(lines, "hierarchy");
         }
 
-        [MenuItem("GameObject/发送到 DSH 输入框/UI 结构树", false, 12)]
         public static void SendUiTree()
         {
             var roots = Selection.gameObjects.Where(g => g.GetComponent<RectTransform>() != null).ToArray();
@@ -934,7 +1066,6 @@ namespace DshCapture
         }
 
         // ---------- Project / Assets ----------
-        [MenuItem("Assets/发送到 DSH 输入框/资产引用", false, 10)]
         public static void SendAssetRef()
         {
             var paths = Selection.assetGUIDs
@@ -945,7 +1076,6 @@ namespace DshCapture
             DshComposeSender.Send(paths.Select(DshRef.ForAsset), "project");
         }
 
-        [MenuItem("Assets/发送到 DSH 输入框/资产内容（Prefab 层级）", false, 11)]
         public static void SendAssetContent()
         {
             var lines = new List<string>();
@@ -964,8 +1094,7 @@ namespace DshCapture
             DshComposeSender.Send(lines, "project");
         }
 
-        // ---------- 截屏（落盘 + 路径令牌） ----------
-        [MenuItem("Tools/DSH Bridge/截屏 Game 视图", false, 20)]
+        // ---------- 截屏（落盘 + 路径令牌；同属"送进输入框"，没窗时也不出现） ----------
         public static void CaptureGameView()
         {
             var cam = Camera.allCameras.FirstOrDefault(c => c.isActiveAndEnabled);
@@ -973,7 +1102,6 @@ namespace DshCapture
             SendShot("game", "Game 视图", cam);
         }
 
-        [MenuItem("Tools/DSH Bridge/截屏 Scene 视图", false, 21)]
         public static void CaptureSceneView()
         {
             var sv = SceneView.lastActiveSceneView;

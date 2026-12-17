@@ -19,7 +19,7 @@ Editor/Plugins/x86_64/WebView2Loader.dll
 | 超时 | `DshBridge.TimeoutSec` | 10s |
 | 写入模式 | `DshBridge.ComposeMode` | 0 = 追加（引用块），1 = 替换草稿 |
 
-投递走 `POST <端点>/unity-pool/api/compose`，载荷 `{workspace, sessionId, windowId, text, mode, source}`。`sessionId` 取当前内嵌窗正在看的会话；它来自 2s 一轮的标题轮询，窗口里刚点「新会话」时还是旧的，所以同时报 `windowId`——宿主按「这扇窗页面自报的当前会话」校正目标（`pickComposeTarget`），避免引用投进旧会话、页面永远拉不到。
+投递走 `POST <端点>/unity-pool/api/compose`，载荷 `{workspace, sessionId, windowId, text, mode, source}`。目标会话由宿主按 `windowId` 定（页面自报与桥接表都是实时的），`sessionId` 只是旧客户端/无人接时的兜底 —— 它是开窗快照 + 2s 标题轮询跟进的滞后副本，不参与路由。
 
 ## 菜单与令牌
 

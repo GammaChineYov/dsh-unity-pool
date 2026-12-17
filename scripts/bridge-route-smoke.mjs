@@ -117,6 +117,14 @@ async function call(method, url, body) {
   const a = pickComposeTarget(store, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: ws }, view, now)
   check('页面自报新会话 ⇒ 改投新会话', a.sessionId === 's-new' && a.retargetedFrom === 's-old', JSON.stringify(a))
 
+  // 桥的句柄是 windowId：Unity 报什么都不影响目标
+  const g = pickComposeTarget(store, { text: 'x', windowId: 'embed-a', workspace: ws }, view, now)
+  check('无 sessionId + 本窗在接 ⇒ 按 windowId 投', g.sessionId === 's-new' && g.retargetedFrom === null, JSON.stringify(g))
+
+  const noRep = { ...store, uiActive: new Map() }
+  const h = pickComposeTarget(noRep, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: ws }, view, now)
+  check('页面未自报 ⇒ 按本窗桥接投（不采信轮询来的 sid）', h.sessionId === 's-new' && h.retargetedFrom === 's-old', JSON.stringify(h))
+
   // 同一台 Unity 上另开了别的工程窗：窗口归属对不上就不能用它的自报
   const view2 = { bridges: [{ sessionId: 's-old', windowId: 'embed-b' }, { sessionId: 's-new', windowId: 'embed-a' }], activeSession: 's-new' }
   const b = pickComposeTarget(store, { text: 'x', sessionId: 's-old', windowId: 'embed-a', workspace: 'D:/Project/_Other' }, view2, now)
@@ -139,7 +147,37 @@ async function call(method, url, body) {
   check('过期自报不采信 ⇒ 用本窗桥接', f.sessionId === 's-new', JSON.stringify(f))
 }
 
-// 7) 不拦其它路由（返回 false 交回主 handler）
+// 7) 事件驱动取件（v0.17.7）：挂起 → submit/release 唤醒，超时空手返回
+{
+  hub.acquire('s-wait', { windowId: 'embed-w' })
+  const t0 = Date.now()
+  const p = hub.wait('s-wait', 'embed-w', 5000)
+  setTimeout(() => hub.submit({ text: '[unity:obj] X', mode: 'append', sessionId: 's-wait' }), 10)
+  const v = await p
+  check('wait：submit 立即唤醒并带回条目',
+    v.bridged === true && v.items.length === 1 && v.items[0].text === '[unity:obj] X', JSON.stringify(v))
+  check('wait：唤醒不等超时（<1s）', Date.now() - t0 < 1000, Date.now() - t0)
+
+  const p2 = hub.wait('s-wait', 'embed-w', 5000)
+  setTimeout(() => hub.release('s-wait'), 10)
+  const v2 = await p2
+  check('wait：release 唤醒并回 bridged:false', v2.bridged === false && v2.items.length === 0, JSON.stringify(v2))
+
+  const t1 = Date.now()
+  const v3 = await hub.wait('s-wait', 'embed-w', 200)
+  check('wait：无事件 ⇒ 到点返回空手（兼心跳）',
+    v3.items.length === 0 && Date.now() - t1 >= 150, JSON.stringify({ ms: Date.now() - t1, v: v3 }))
+
+  hub.acquire('s-wait', { windowId: 'embed-w' })
+  const p4 = hub.wait('s-wait', 'embed-w', 5000)
+  const p5 = hub.wait('s-wait', 'embed-w', 5000)   // 同窗重复挂起：旧的应先返回
+  const v4 = await p4
+  check('wait：同窗重复挂起时旧连接立即返回', v4.bridged === true, JSON.stringify(v4))
+  hub.release('s-wait')
+  await p5
+}
+
+// 8) 不拦其它路由（返回 false 交回主 handler）
 {
   const r = await call('GET', '/unity-pool/api/status')
   check('其它路由不被拦', r.handled === false, JSON.stringify(r))

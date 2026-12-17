@@ -40,7 +40,7 @@ dsh 宿主  lib/index.js（cordis 插件）                         ││
                                                              │
 dsh 页面  lib/client.js（两个插槽）                            │
   ├─ 会话头部 utilities：「Unity」胶囊 + 面板（服务/实例/开关/启停/模态窗）
-  └─ 输入框 dock：绑定芯片（含 ⇄ 桥接标志）、桥接芯片、注入泵（1.5s 轮询 → inputActions）◀┘
+  └─ 输入框 dock：绑定芯片（含 ⇄ 桥接标志）、桥接芯片、注入泵（挂起等事件 → inputActions）◀┘
 ```
 
 ### 数据模型
@@ -214,8 +214,9 @@ pwsh scripts/install-unity-capture.ps1 -ProjectPath "<Unity 工程根目录>"
 | `POST /install-capture` `{sessionId, projectPath?}` | 把 Unity 包写进工程 `Packages/` |
 | `POST /bridge` `{sessionId, action:'acquire'\|'release', windowId?, project?}` | 建立 / 断开桥接；`acquire` 会顺带纠正绑定 |
 | `GET /bridge?sessionId=` | 桥接视图（`bridges` / `embeds` / `activeSession`） |
-| `POST /compose` `{text, mode, source, sessionId?, windowId?}` | Unity 侧投递令牌（未桥接 409 `no-bridge`）；目标会话按页面自报优先校正 |
-| `GET /compose?sessionId=&windowId=` | 页面轮询取件（兼心跳，只有持有该 `windowId` 的页面能取） |
+| `POST /compose` `{text, mode, source, sessionId?, windowId?}` | Unity 侧投递令牌（未桥接 409 `no-bridge`）；目标会话按 `windowId` 取页面自报/桥接，`sessionId` 仅旧客户端兜底 |
+| `GET /compose?sessionId=&windowId=` | 立即取件（兼心跳，只有持有该 `windowId` 的页面能取；首拉与旧页面用） |
+| `GET /compose/wait?sessionId=&windowId=&timeout=` | 事件驱动取件：挂起到有件/桥接变化，超时空手返回（默认 25s，兼心跳） |
 | `POST /compose/ack` `{sessionId, ids[]}` | 确认出队 |
 | `GET /compose/view` | 注入队列诊断 |
 | `GET /embed/auth?dshEmbed=&session=&project=` | 现签会话 cookie 后 302 进首页（内嵌窗专用） |

@@ -265,7 +265,7 @@ namespace DshCapture
     public static class DshEmbed
     {
         /// <summary>本包版本（必须与 package.json 同步；dsh 侧据此判断 Unity 端代码新旧）。</summary>
-        public const string EntryVersion = "0.9.7";
+        public const string EntryVersion = "0.9.8";
 
         /// <summary>建窗与拿不到会话名时的兜底标题（Add Tab 菜单里也显示这个）。</summary>
         internal const string DefaultTitle = "DSH 会话";
@@ -300,6 +300,9 @@ namespace DshCapture
                 }
                 if (Windows.Count > 0)
                     Debug.Log("[DshEmbed] 域重载后恢复 " + Windows.Count + " 个内嵌窗");
+                // 重载重建了菜单 registry（也清空了 DshEntryMenus 的静态态）：按恢复后的窗口态重放一遍。
+                // 必须排在这里 —— 早于上面的 Restore 会读到"一扇窗都没有"，把入口全摘掉。
+                DshEntryMenus.Refresh();
             }
             catch (Exception err)
             {
@@ -391,6 +394,29 @@ namespace DshCapture
             return fallback != null ? fallback.WindowId : string.Empty;
         }
 
+        /// <summary>
+        /// 此刻是否至少有一扇**活着的内嵌会话窗**（= 令牌有地方可投）。
+        ///
+        /// 「有没有开桥接的内嵌窗」的唯一判据：编辑器侧的入口显隐（DshEntryMenus、Inspector 按钮、
+        /// 属性右键）都读这一个属性，别各写一套 —— 判据分叉就会出现"菜单在、窗口不在"。
+        /// 顺带清掉已销毁（UnityEngine.Object 假 null）的登记，免得关窗后永远报"还有窗"。
+        /// </summary>
+        public static bool AnyOpen
+        {
+            get
+            {
+                List<string> dead = null;
+                foreach (var kv in Windows)
+                {
+                    if (kv.Value != null) return true;
+                    if (dead == null) dead = new List<string>();
+                    dead.Add(kv.Key);
+                }
+                if (dead != null) for (int i = 0; i < dead.Count; i++) Windows.Remove(dead[i]);
+                return false;
+            }
+        }
+
         // ---- 契约：三个静态入口 ----
 
         /// <summary>打开（或复用）会话窗口，返回 `dsh-embed:embed:&lt;windowId&gt;`。</summary>
@@ -410,6 +436,7 @@ namespace DshCapture
                 win.Show();
                 win.Focus();
                 win.Repaint();
+                DshEntryMenus.Refresh();      // 窗开了：把「发送到 DSH 输入框」那几项挂回菜单
                 return "dsh-embed:embed:" + windowId;
             }
             catch (Exception err)
@@ -429,6 +456,7 @@ namespace DshCapture
                 if (Windows.TryGetValue(key, out win) && win != null) { win.Close(); closed = true; }
                 Windows.Remove(key);
                 RetireOrphanHosts();     // 关窗后立刻清残留：别把空白宿主框留在屏幕上
+                DshEntryMenus.Refresh(); // 最后一扇窗关掉后，编辑器入口应当立刻消失
                 return "dsh-embed:closed:" + key + ":" + (closed ? "1" : "0");
             }
             catch (Exception err)
@@ -647,6 +675,10 @@ namespace DshCapture
         internal static void Forget(string windowId)
         {
             if (!string.IsNullOrEmpty(windowId)) Windows.Remove(windowId);
+            // 用户点 × 直接关窗走的是 OnDisable/OnDestroy → 这里；入口必须跟着消失。
+            // 域重载时编辑器正忙（isCompiling/isUpdating），这时别碰菜单 API ——
+            // 重载完 RestoreAfterReload 会按恢复后的窗口态再 Refresh 一次。
+            if (!EditorApplication.isCompiling && !EditorApplication.isUpdating) DshEntryMenus.Refresh();
         }
 
         static void ShutdownAll()

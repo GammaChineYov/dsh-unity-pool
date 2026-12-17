@@ -386,6 +386,27 @@ function mockFetch(url, opts) {
     }
     return Promise.resolve({ json: () => Promise.resolve({ ok: true, value: { sessionId: MOCK_SESSION, bridged: composeBridged, bridges: [] } }) })
   }
+  // v0.17.7：事件驱动取件。空队列就挂起，pushCompose 唤醒；waitMissing 模拟旧 host（404）
+  if (typeof url === 'string' && url.includes('/unity-pool/api/compose/wait')) {
+    lastComposeWait = url
+    if (waitMissing) return Promise.resolve({ status: 404, json: () => Promise.resolve({ ok: false }) })
+    if (composeQueue.length) return Promise.resolve(waitResult())
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        cleanup()
+        const e = new Error('aborted')
+        e.name = 'AbortError'
+        reject(e)
+      }
+      const cleanup = () => {
+        pendingWaits = pendingWaits.filter(x => x !== wake)
+        if (opts && opts.signal) opts.signal.removeEventListener('abort', onAbort)
+      }
+      const wake = () => { cleanup(); resolve(waitResult()) }
+      pendingWaits.push(wake)
+      if (opts && opts.signal) opts.signal.addEventListener('abort', onAbort)
+    })
+  }
   if (typeof url === 'string' && url.includes('/unity-pool/api/compose')) {
     lastComposePoll = url
     const items = composeQueue.splice(0, composeQueue.length)
@@ -396,10 +417,24 @@ function mockFetch(url, opts) {
 const clipboardWrites = []
 // compose 测试用的可变装置
 let lastComposePoll = ''
+let lastComposeWait = ''
 let lastComposeAck = null
 let lastBridgeBody = null
 let composeBridged = true
 const composeQueue = []
+// v0.17.7：长轮询装置 —— 空队列时挂起，push 时唤醒（模拟宿主的事件驱动）
+let pendingWaits = []
+let waitMissing = false
+function waitResult() {
+  const items = composeQueue.splice(0, composeQueue.length)
+  return { json: () => Promise.resolve({ ok: true, value: { bridged: composeBridged, items: items } }) }
+}
+function pushCompose(item) {
+  composeQueue.push(item)
+  const ws = pendingWaits
+  pendingWaits = []
+  ws.forEach(w => w())
+}
 // v0.16：embed/open 装置
 let lastEmbedOpen = null
 let embedOpenCalls = 0
@@ -428,6 +463,9 @@ const sandbox = {
   navigator: { clipboard: { writeText: (t) => { clipboardWrites.push(t); return Promise.resolve() } } },
   setInterval: () => 0,
   clearInterval: () => {},
+  // v0.17.7：取件改成事件挂起 + 定时重挂，沙箱要给真实定时器（否则 schedule 直接 ReferenceError）
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (id) => clearTimeout(id),
   Event: class { constructor(type) { this.type = type } },
   HTMLTextAreaElement: class { },
   HTMLInputElement: class { },
@@ -714,15 +752,17 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
     }
     const p2 = { sessionId: MOCK_SESSION, inputActions: actions }
 
-    // 1) 挂载：探测桥接状态 + 轮询带 sessionId
-    lastComposePoll = ''
+    // 1) 挂载：探测桥接状态 + 事件驱动取件带 sessionId
+    lastComposeWait = ''
     composeBridged = true
     await settle(pump, p2, 2)
-    check('v0.15：轮询带上 sessionId', lastComposePoll.includes('/unity-pool/api/compose?sessionId=' + MOCK_SESSION), lastComposePoll)
+    const seenPull1 = lastComposeWait + ' ' + lastComposePoll
+    check('v0.17.7：取件带 sessionId + windowId（首拉立即，之后挂起）',
+      seenPull1.includes('/unity-pool/api/compose?sessionId=' + MOCK_SESSION) || seenPull1.includes('/unity-pool/api/compose/wait?sessionId=' + MOCK_SESSION), seenPull1)
     check('v0.15：空队列不写输入框', quotes.length === 0 && drafts.length === 0, JSON.stringify({ quotes, drafts }))
 
     // 2) append：走 insertQuote（原子引用块），并 ack
-    composeQueue.push({ id: 201, text: '[unity:obj] Panel/Button', mode: 'append' })
+    pushCompose({ id: 201, text: '[unity:obj] Panel/Button', mode: 'append' })
     lastComposeAck = null
     await settle(pump, p2, 2)
     await new Promise(r => setTimeout(r, 10))
@@ -731,14 +771,14 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
     check('v0.15：ack 带 sessionId', Boolean(lastComposeAck) && lastComposeAck.sessionId === MOCK_SESSION, JSON.stringify(lastComposeAck))
 
     // 3) replace：走 setDraft（整体替换，不叠加引用块）
-    composeQueue.push({ id: 202, text: 'ONLY-THIS', mode: 'replace' })
+    pushCompose({ id: 202, text: 'ONLY-THIS', mode: 'replace' })
     await settle(pump, p2, 2)
     await new Promise(r => setTimeout(r, 10))
     check('v0.15：replace → setDraft', drafts.length === 1 && drafts[0] === 'ONLY-THIS', JSON.stringify(drafts))
 
     // 4) 未桥接：不消费队列（避免把令牌喂给错会话）
     composeBridged = false
-    composeQueue.push({ id: 203, text: 'SHOULD-STAY', mode: 'append' })
+    pushCompose({ id: 203, text: 'SHOULD-STAY', mode: 'append' })
     lastComposeAck = null
     const qBefore = quotes.length
     await settle(pump, p2, 2)
@@ -751,6 +791,15 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
     const pumpTree = await settle(pump, p2, 1)
     check('v0.15：泵不渲染 UI（返回 null）', pumpTree === null || pumpTree === undefined, JSON.stringify(pumpTree))
     composeQueue.length = 0
+
+    // 6) 旧 host（没有 /compose/wait）⇒ 退回 1.5s 短轮询，功能不中断
+    waitMissing = true
+    lastComposePoll = ''
+    await settle(pump, p2, 1)
+    await new Promise(r => setTimeout(r, 1600))
+    check('v0.17.7：wait 404 ⇒ 退回 /compose 短轮询',
+      lastComposePoll.indexOf('/unity-pool/api/compose?sessionId=') >= 0, lastComposePoll)
+    waitMissing = false
   }
 
   // 6) v0.17.3：未桥接才有独立「桥接」胶囊；桥接后收进实例胶囊的 ⇄ 标志（不再两粒并排）
@@ -840,10 +889,11 @@ const closeBtns = buttons(utRunning).filter(b => b.props.children === '关闭')
   // 4) 泵轮询带 windowId（同一会话在多个窗口打开时，只有持有者消费队列）
   const reg2 = registrations.find(r => r.opts && String(r.opts.id || '').indexOf('compose') >= 0)
   if (reg2) {
+    lastComposeWait = ''
     lastComposePoll = ''
     composeBridged = true
     await settle(reg2.Comp, { sessionId: 'sess-wid', inputActions: { insertQuote: () => true } }, 2)
-    check('v0.16：轮询带 windowId', lastComposePoll.includes('windowId='), lastComposePoll)
+    check('v0.16：取件带 windowId', (lastComposeWait + ' ' + lastComposePoll).includes('windowId='), lastComposeWait + ' ' + lastComposePoll)
   }
 }
 
